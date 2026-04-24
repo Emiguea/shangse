@@ -81,29 +81,32 @@ class PerceptualLoss(nn.Module):
         vgg = models.vgg19(weights=VGG19_Weights.IMAGENET1K_V1).features
         
         # 我们需要使用的层（通常使用relu1_1, relu2_1, relu3_1, relu4_1, relu5_1）
-        self.vgg_layers = {
-            '0': 'relu1_1',
-            '5': 'relu2_1',
-            '10': 'relu3_1',
-            '19': 'relu4_1',
-            '28': 'relu5_1'
+        # VGG19 features结构：
+        # 0: Conv2d(3, 64)
+        # 1: ReLU (relu1_1)
+        # 2: Conv2d(64, 64)
+        # 3: ReLU
+        # 4: MaxPool2d
+        # 5: Conv2d(64, 128)
+        # 6: ReLU (relu2_1)
+        # ...
+        self.feature_layer_indices = {
+            1: 'relu1_1',
+            6: 'relu2_1',
+            11: 'relu3_1',
+            20: 'relu4_1',
+            29: 'relu5_1'
         }
         
-        # 提取需要的层
-        self.vgg_subnets = nn.ModuleDict()
-        prev_layer_idx = 0
-        for layer_idx, layer_name in sorted(self.vgg_layers.items(), key=lambda x: int(x[0])):
-            layer_idx = int(layer_idx)
-            # 提取从prev_layer_idx到layer_idx的层
-            subnet = nn.Sequential()
-            for i in range(prev_layer_idx, layer_idx + 1):
-                subnet.add_module(str(i), vgg[i])
-            self.vgg_subnets[layer_name] = subnet
-            prev_layer_idx = layer_idx + 1
+        # 保存VGG模型
+        self.vgg = vgg
         
         # 冻结VGG模型的参数
-        for param in self.parameters():
+        for param in self.vgg.parameters():
             param.requires_grad = False
+        
+        # 将模型设置为评估模式
+        self.vgg.eval()
         
         # VGG的预处理参数
         self.register_buffer('mean', torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))
@@ -132,6 +135,25 @@ class PerceptualLoss(nn.Module):
         
         return x
     
+    def extract_features(self, x):
+        """
+        逐层前向传播，在指定层提取特征
+        :param x: 输入图像（已预处理）
+        :return: 包含各层特征的字典
+        """
+        features = {}
+        
+        # 逐层前向传播
+        for layer_idx, layer in enumerate(self.vgg):
+            x = layer(x)
+            
+            # 检查是否是需要提取特征的层
+            if layer_idx in self.feature_layer_indices:
+                layer_name = self.feature_layer_indices[layer_idx]
+                features[layer_name] = x
+        
+        return features
+    
     def forward(self, fake_image, real_image):
         """
         计算感知损失
@@ -143,25 +165,19 @@ class PerceptualLoss(nn.Module):
         fake_image = self.preprocess(fake_image)
         real_image = self.preprocess(real_image)
         
-        # 计算各层的特征和损失
+        # 提取各层特征
+        fake_features = self.extract_features(fake_image)
+        real_features = self.extract_features(real_image)
+        
+        # 计算各层的损失
         total_loss = 0.0
         
-        fake_features = {}
-        real_features = {}
-        
-        # 逐层计算特征
-        x_fake = fake_image
-        x_real = real_image
-        
-        for layer_name, subnet in self.vgg_subnets.items():
-            x_fake = subnet(x_fake)
-            x_real = subnet(x_real)
-            
-            fake_features[layer_name] = x_fake
-            real_features[layer_name] = x_real
+        for layer_name in self.layer_weights.keys():
+            fake_feat = fake_features[layer_name]
+            real_feat = real_features[layer_name]
             
             # 计算L1损失
-            loss = F.l1_loss(x_fake, x_real)
+            loss = F.l1_loss(fake_feat, real_feat)
             total_loss += loss * self.layer_weights[layer_name]
         
         return total_loss, fake_features, real_features
