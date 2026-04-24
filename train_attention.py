@@ -33,17 +33,41 @@ def parse_args():
     parser.add_argument('--num_workers', type=int, default=Config.NUM_WORKERS,
                         help='Number of workers for data loading')
     
-    # 模型参数
-    parser.add_argument('--bilinear', action='store_true', default=True,
-                        help='Use bilinear upsampling in generator')
-    parser.add_argument('--use_attention', action='store_true', default=True,
-                        help='Use CBAM attention modules')
-    parser.add_argument('--use_semantic_branch', action='store_true', default=True,
-                        help='Use semantic segmentation auxiliary branch')
+    # 模型参数 - bilinear
+    bilinear_group = parser.add_mutually_exclusive_group()
+    bilinear_group.add_argument('--bilinear', action='store_true', dest='bilinear',
+                                 help='Use bilinear upsampling in generator')
+    bilinear_group.add_argument('--no-bilinear', action='store_false', dest='bilinear',
+                                 help='Do NOT use bilinear upsampling (use transposed conv instead)')
+    parser.set_defaults(bilinear=True)
+    
+    # 模型参数 - use_attention
+    use_attention_group = parser.add_mutually_exclusive_group()
+    use_attention_group.add_argument('--use_attention', action='store_true', dest='use_attention',
+                                      help='Use CBAM attention modules')
+    use_attention_group.add_argument('--no-use_attention', action='store_false', dest='use_attention',
+                                      help='Do NOT use CBAM attention modules')
+    parser.set_defaults(use_attention=True)
+    
+    # 模型参数 - use_semantic_branch
+    use_semantic_branch_group = parser.add_mutually_exclusive_group()
+    use_semantic_branch_group.add_argument('--use_semantic_branch', action='store_true', dest='use_semantic_branch',
+                                            help='Use semantic segmentation auxiliary branch')
+    use_semantic_branch_group.add_argument('--no-use_semantic_branch', action='store_false', dest='use_semantic_branch',
+                                            help='Do NOT use semantic segmentation auxiliary branch')
+    parser.set_defaults(use_semantic_branch=True)
+    
+    # 模型参数 - 其他
     parser.add_argument('--num_semantic_classes', type=int, default=4,
                         help='Number of semantic classes')
-    parser.add_argument('--use_semantic_attention', action='store_true', default=True,
-                        help='Use semantic-aware attention in decoder')
+    
+    # 模型参数 - use_semantic_attention
+    use_semantic_attention_group = parser.add_mutually_exclusive_group()
+    use_semantic_attention_group.add_argument('--use_semantic_attention', action='store_true', dest='use_semantic_attention',
+                                                help='Use semantic-aware attention in decoder')
+    use_semantic_attention_group.add_argument('--no-use_semantic_attention', action='store_false', dest='use_semantic_attention',
+                                                help='Do NOT use semantic-aware attention in decoder')
+    parser.set_defaults(use_semantic_attention=True)
     
     # 训练参数
     parser.add_argument('--num_epochs', type=int, default=Config.NUM_EPOCHS,
@@ -72,8 +96,14 @@ def parse_args():
                         help='Use external semantic labels for training')
     parser.add_argument('--semantic_label_dir', type=str, default=None,
                         help='Directory containing semantic label images')
-    parser.add_argument('--use_attention_loss', action='store_true', default=True,
-                        help='Use attention consistency loss')
+    
+    # use_attention_loss 参数
+    use_attention_loss_group = parser.add_mutually_exclusive_group()
+    use_attention_loss_group.add_argument('--use_attention_loss', action='store_true', dest='use_attention_loss',
+                                           help='Use attention consistency loss')
+    use_attention_loss_group.add_argument('--no-use_attention_loss', action='store_false', dest='use_attention_loss',
+                                           help='Do NOT use attention consistency loss')
+    parser.set_defaults(use_attention_loss=True)
     
     # 保存和验证参数
     parser.add_argument('--save_freq', type=int, default=Config.SAVE_FREQ,

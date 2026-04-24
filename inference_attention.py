@@ -29,28 +29,74 @@ def parse_args():
                         help='Path to trained generator model checkpoint')
     parser.add_argument('--image_size', type=int, default=Config.IMAGE_SIZE,
                         help='Image size for processing')
-    parser.add_argument('--bilinear', action='store_true', default=True,
-                        help='Use bilinear upsampling (must match training)')
     
-    # 注意力模型参数
-    parser.add_argument('--use_attention', action='store_true', default=True,
-                        help='Use CBAM attention modules')
-    parser.add_argument('--use_semantic_branch', action='store_true', default=True,
-                        help='Use semantic segmentation auxiliary branch')
+    # bilinear 参数
+    bilinear_group = parser.add_mutually_exclusive_group()
+    bilinear_group.add_argument('--bilinear', action='store_true', dest='bilinear',
+                                 help='Use bilinear upsampling (must match training)')
+    bilinear_group.add_argument('--no-bilinear', action='store_false', dest='bilinear',
+                                 help='Do NOT use bilinear upsampling (use transposed conv, must match training)')
+    parser.set_defaults(bilinear=True)
+    
+    # use_attention 参数
+    use_attention_group = parser.add_mutually_exclusive_group()
+    use_attention_group.add_argument('--use_attention', action='store_true', dest='use_attention',
+                                      help='Use CBAM attention modules')
+    use_attention_group.add_argument('--no-use_attention', action='store_false', dest='use_attention',
+                                      help='Do NOT use CBAM attention modules')
+    parser.set_defaults(use_attention=True)
+    
+    # use_semantic_branch 参数
+    use_semantic_branch_group = parser.add_mutually_exclusive_group()
+    use_semantic_branch_group.add_argument('--use_semantic_branch', action='store_true', dest='use_semantic_branch',
+                                            help='Use semantic segmentation auxiliary branch')
+    use_semantic_branch_group.add_argument('--no-use_semantic_branch', action='store_false', dest='use_semantic_branch',
+                                            help='Do NOT use semantic segmentation auxiliary branch')
+    parser.set_defaults(use_semantic_branch=True)
+    
+    # 其他模型参数
     parser.add_argument('--num_semantic_classes', type=int, default=4,
                         help='Number of semantic classes')
-    parser.add_argument('--use_semantic_attention', action='store_true', default=True,
-                        help='Use semantic-aware attention in decoder')
     
-    # 可视化参数
-    parser.add_argument('--save_original', action='store_true', default=True,
-                        help='Save original grayscale image alongside colorized image')
-    parser.add_argument('--save_comparison', action='store_true', default=True,
-                        help='Save side-by-side comparison image')
-    parser.add_argument('--save_semantic', action='store_true', default=True,
-                        help='Save semantic segmentation visualization')
-    parser.add_argument('--save_attention', action='store_true', default=True,
-                        help='Save attention map visualization')
+    # use_semantic_attention 参数
+    use_semantic_attention_group = parser.add_mutually_exclusive_group()
+    use_semantic_attention_group.add_argument('--use_semantic_attention', action='store_true', dest='use_semantic_attention',
+                                                help='Use semantic-aware attention in decoder')
+    use_semantic_attention_group.add_argument('--no-use_semantic_attention', action='store_false', dest='use_semantic_attention',
+                                                help='Do NOT use semantic-aware attention in decoder')
+    parser.set_defaults(use_semantic_attention=True)
+    
+    # 可视化参数 - save_original
+    save_original_group = parser.add_mutually_exclusive_group()
+    save_original_group.add_argument('--save_original', action='store_true', dest='save_original',
+                                      help='Save original grayscale image alongside colorized image')
+    save_original_group.add_argument('--no-save_original', action='store_false', dest='save_original',
+                                      help='Do NOT save original grayscale image')
+    parser.set_defaults(save_original=True)
+    
+    # 可视化参数 - save_comparison
+    save_comparison_group = parser.add_mutually_exclusive_group()
+    save_comparison_group.add_argument('--save_comparison', action='store_true', dest='save_comparison',
+                                        help='Save side-by-side comparison image')
+    save_comparison_group.add_argument('--no-save_comparison', action='store_false', dest='save_comparison',
+                                        help='Do NOT save side-by-side comparison image')
+    parser.set_defaults(save_comparison=True)
+    
+    # 可视化参数 - save_semantic
+    save_semantic_group = parser.add_mutually_exclusive_group()
+    save_semantic_group.add_argument('--save_semantic', action='store_true', dest='save_semantic',
+                                      help='Save semantic segmentation visualization')
+    save_semantic_group.add_argument('--no-save_semantic', action='store_false', dest='save_semantic',
+                                      help='Do NOT save semantic segmentation visualization')
+    parser.set_defaults(save_semantic=True)
+    
+    # 可视化参数 - save_attention
+    save_attention_group = parser.add_mutually_exclusive_group()
+    save_attention_group.add_argument('--save_attention', action='store_true', dest='save_attention',
+                                       help='Save attention map visualization')
+    save_attention_group.add_argument('--no-save_attention', action='store_false', dest='save_attention',
+                                       help='Do NOT save attention map visualization')
+    parser.set_defaults(save_attention=True)
     
     # 批量处理参数
     parser.add_argument('--batch_size', type=int, default=1,

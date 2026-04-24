@@ -33,8 +33,12 @@ def parse_args():
                         help='Number of workers for data loading')
     
     # 模型参数
-    parser.add_argument('--bilinear', action='store_true', default=True,
-                        help='Use bilinear upsampling in generator')
+    bilinear_group = parser.add_mutually_exclusive_group()
+    bilinear_group.add_argument('--bilinear', action='store_true', dest='bilinear',
+                                 help='Use bilinear upsampling in generator')
+    bilinear_group.add_argument('--no-bilinear', action='store_false', dest='bilinear',
+                                 help='Do NOT use bilinear upsampling (use transposed conv instead)')
+    parser.set_defaults(bilinear=True)
     
     # 训练参数
     parser.add_argument('--num_epochs', type=int, default=Config.NUM_EPOCHS,

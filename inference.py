@@ -29,8 +29,14 @@ def parse_args():
                         help='Path to trained generator model checkpoint')
     parser.add_argument('--image_size', type=int, default=Config.IMAGE_SIZE,
                         help='Image size for processing')
-    parser.add_argument('--bilinear', action='store_true', default=True,
-                        help='Use bilinear upsampling (must match training)')
+    
+    # bilinear 参数
+    bilinear_group = parser.add_mutually_exclusive_group()
+    bilinear_group.add_argument('--bilinear', action='store_true', dest='bilinear',
+                                 help='Use bilinear upsampling (must match training)')
+    bilinear_group.add_argument('--no-bilinear', action='store_false', dest='bilinear',
+                                 help='Do NOT use bilinear upsampling (use transposed conv, must match training)')
+    parser.set_defaults(bilinear=True)
     
     # 批量处理参数
     parser.add_argument('--batch_size', type=int, default=Config.BATCH_SIZE,
@@ -38,11 +44,21 @@ def parse_args():
     parser.add_argument('--num_workers', type=int, default=0,  # 推理时通常使用0个worker
                         help='Number of workers for data loading')
     
-    # 可视化参数
-    parser.add_argument('--save_original', action='store_true', default=True,
-                        help='Save original grayscale image alongside colorized image')
-    parser.add_argument('--save_comparison', action='store_true', default=True,
-                        help='Save side-by-side comparison image')
+    # 可视化参数 - save_original
+    save_original_group = parser.add_mutually_exclusive_group()
+    save_original_group.add_argument('--save_original', action='store_true', dest='save_original',
+                                      help='Save original grayscale image alongside colorized image')
+    save_original_group.add_argument('--no-save_original', action='store_false', dest='save_original',
+                                      help='Do NOT save original grayscale image')
+    parser.set_defaults(save_original=True)
+    
+    # 可视化参数 - save_comparison
+    save_comparison_group = parser.add_mutually_exclusive_group()
+    save_comparison_group.add_argument('--save_comparison', action='store_true', dest='save_comparison',
+                                        help='Save side-by-side comparison image')
+    save_comparison_group.add_argument('--no-save_comparison', action='store_false', dest='save_comparison',
+                                        help='Do NOT save side-by-side comparison image')
+    parser.set_defaults(save_comparison=True)
     
     return parser.parse_args()
 
