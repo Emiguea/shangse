@@ -360,21 +360,39 @@ def validate(generator, discriminator, criterion, data_loader, device, epoch, wr
     return avg_val_loss_g, avg_val_loss_d
 
 
-def save_checkpoint(generator, discriminator, optimizer_g, optimizer_d, epoch, loss, filepath):
+def save_checkpoint(generator, discriminator, optimizer_g, optimizer_d, epoch, loss, filepath,
+                    bilinear=True, use_attention=True, use_semantic_branch=True,
+                    num_semantic_classes=4, use_semantic_attention=True):
     """
     保存模型检查点
+    同时保存模型的架构参数，用于加载时的校验
     """
+    # 收集模型架构参数
+    model_arch_params = {
+        'model_type': 'AttentionUNetGenerator',
+        'n_channels': generator.n_channels,
+        'n_classes': generator.n_classes,
+        'bilinear': bilinear,
+        'use_attention': use_attention,
+        'use_semantic_branch': use_semantic_branch,
+        'num_semantic_classes': num_semantic_classes,
+        'use_semantic_attention': use_semantic_attention,
+    }
+    
     checkpoint = {
         'epoch': epoch,
         'generator_state_dict': generator.state_dict(),
         'discriminator_state_dict': discriminator.state_dict(),
         'optimizer_g_state_dict': optimizer_g.state_dict(),
         'optimizer_d_state_dict': optimizer_d.state_dict(),
-        'loss': loss
+        'loss': loss,
+        'model_arch_params': model_arch_params,
+        'timestamp': time.strftime('%Y-%m-%d %H:%M:%S')
     }
     
     torch.save(checkpoint, filepath)
     print(f'Checkpoint saved to {filepath}')
+    print(f'  - Model architecture: {model_arch_params}')
 
 
 def load_checkpoint(filepath, generator, discriminator, optimizer_g, optimizer_d, device):
@@ -535,7 +553,12 @@ def main(args):
                 best_model_path = os.path.join(Config.CHECKPOINT_DIR, f'{args.experiment_name}_best.pth')
                 save_checkpoint(
                     generator, discriminator, optimizer_g, optimizer_d,
-                    epoch, val_loss_g, best_model_path
+                    epoch, val_loss_g, best_model_path,
+                    bilinear=args.bilinear,
+                    use_attention=args.use_attention,
+                    use_semantic_branch=args.use_semantic_branch,
+                    num_semantic_classes=args.num_semantic_classes,
+                    use_semantic_attention=args.use_semantic_attention
                 )
         
         # 定期保存检查点
@@ -543,14 +566,24 @@ def main(args):
             checkpoint_path = os.path.join(Config.CHECKPOINT_DIR, f'{args.experiment_name}_epoch_{epoch+1}.pth')
             save_checkpoint(
                 generator, discriminator, optimizer_g, optimizer_d,
-                epoch, train_loss_g, checkpoint_path
+                epoch, train_loss_g, checkpoint_path,
+                bilinear=args.bilinear,
+                use_attention=args.use_attention,
+                use_semantic_branch=args.use_semantic_branch,
+                num_semantic_classes=args.num_semantic_classes,
+                use_semantic_attention=args.use_semantic_attention
             )
     
     # 保存最终模型
     final_model_path = os.path.join(Config.CHECKPOINT_DIR, f'{args.experiment_name}_final.pth')
     save_checkpoint(
         generator, discriminator, optimizer_g, optimizer_d,
-        args.num_epochs - 1, train_loss_g, final_model_path
+        args.num_epochs - 1, train_loss_g, final_model_path,
+        bilinear=args.bilinear,
+        use_attention=args.use_attention,
+        use_semantic_branch=args.use_semantic_branch,
+        num_semantic_classes=args.num_semantic_classes,
+        use_semantic_attention=args.use_semantic_attention
     )
     
     # 关闭TensorBoard写入器

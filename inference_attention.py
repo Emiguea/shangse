@@ -105,12 +105,169 @@ def parse_args():
     return parser.parse_args()
 
 
+def validate_model_architecture(checkpoint_arch, provided_params, model_path):
+    """
+    校验模型架构参数是否匹配
+    :param checkpoint_arch: 检查点中保存的架构参数
+    :param provided_params: 用户提供的参数
+    :param model_path: 模型路径（用于错误信息）
+    :return: (是否匹配, 不匹配的参数列表)
+    """
+    mismatches = []
+    
+    # 检查 bilinear
+    if 'bilinear' in checkpoint_arch and 'bilinear' in provided_params:
+        if checkpoint_arch['bilinear'] != provided_params['bilinear']:
+            mismatches.append({
+                'param': 'bilinear',
+                'checkpoint': checkpoint_arch['bilinear'],
+                'provided': provided_params['bilinear']
+            })
+    
+    # 检查 use_attention
+    if 'use_attention' in checkpoint_arch and 'use_attention' in provided_params:
+        if checkpoint_arch['use_attention'] != provided_params['use_attention']:
+            mismatches.append({
+                'param': 'use_attention',
+                'checkpoint': checkpoint_arch['use_attention'],
+                'provided': provided_params['use_attention']
+            })
+    
+    # 检查 use_semantic_branch
+    if 'use_semantic_branch' in checkpoint_arch and 'use_semantic_branch' in provided_params:
+        if checkpoint_arch['use_semantic_branch'] != provided_params['use_semantic_branch']:
+            mismatches.append({
+                'param': 'use_semantic_branch',
+                'checkpoint': checkpoint_arch['use_semantic_branch'],
+                'provided': provided_params['use_semantic_branch']
+            })
+    
+    # 检查 num_semantic_classes
+    if 'num_semantic_classes' in checkpoint_arch and 'num_semantic_classes' in provided_params:
+        if checkpoint_arch['num_semantic_classes'] != provided_params['num_semantic_classes']:
+            mismatches.append({
+                'param': 'num_semantic_classes',
+                'checkpoint': checkpoint_arch['num_semantic_classes'],
+                'provided': provided_params['num_semantic_classes']
+            })
+    
+    # 检查 use_semantic_attention
+    if 'use_semantic_attention' in checkpoint_arch and 'use_semantic_attention' in provided_params:
+        if checkpoint_arch['use_semantic_attention'] != provided_params['use_semantic_attention']:
+            mismatches.append({
+                'param': 'use_semantic_attention',
+                'checkpoint': checkpoint_arch['use_semantic_attention'],
+                'provided': provided_params['use_semantic_attention']
+            })
+    
+    return len(mismatches) == 0, mismatches
+
+
 def load_attention_generator(model_path, device, bilinear=True,
                               use_attention=True, use_semantic_branch=True,
-                              num_semantic_classes=4, use_semantic_attention=True):
+                              num_semantic_classes=4, use_semantic_attention=True,
+                              strict_arch_check=True):
     """
     加载训练好的注意力引导生成器模型
+    同时进行架构参数校验，确保模型架构匹配
+    
+    :param model_path: 模型检查点路径
+    :param device: 计算设备
+    :param bilinear: 是否使用双线性插值
+    :param use_attention: 是否使用注意力模块
+    :param use_semantic_branch: 是否使用语义分割辅助分支
+    :param num_semantic_classes: 语义类别数量
+    :param use_semantic_attention: 是否使用语义感知注意力
+    :param strict_arch_check: 是否严格检查架构参数（如果不匹配则抛出异常）
+    :return: 加载好的模型
     """
+    # 首先加载检查点，读取架构参数
+    checkpoint = torch.load(model_path, map_location=device)
+    
+    # 提取检查点中的架构参数（如果有）
+    checkpoint_arch = None
+    if 'model_arch_params' in checkpoint:
+        checkpoint_arch = checkpoint['model_arch_params']
+        print(f'Checkpoint model architecture: {checkpoint_arch}')
+        
+        # 检查模型类型
+        if 'model_type' in checkpoint_arch:
+            if checkpoint_arch['model_type'] != 'AttentionUNetGenerator':
+                raise ValueError(
+                    f"Model type mismatch! "
+                    f"Checkpoint contains '{checkpoint_arch['model_type']}', "
+                    f"but expected 'AttentionUNetGenerator'. "
+                    f"Please use the correct inference script for this model type."
+                )
+    else:
+        print(f'Warning: Checkpoint {model_path} does not contain architecture parameters.')
+        print('This may be an older checkpoint. Architecture parameters cannot be verified.')
+    
+    # 收集用户提供的参数
+    provided_params = {
+        'bilinear': bilinear,
+        'use_attention': use_attention,
+        'use_semantic_branch': use_semantic_branch,
+        'num_semantic_classes': num_semantic_classes,
+        'use_semantic_attention': use_semantic_attention
+    }
+    
+    print(f'Provided architecture parameters: {provided_params}')
+    
+    # 校验架构参数（如果检查点有架构参数）
+    if checkpoint_arch is not None:
+        is_match, mismatches = validate_model_architecture(
+            checkpoint_arch, provided_params, model_path
+        )
+        
+        if not is_match:
+            error_msg = f"\n{'='*80}\n"
+            error_msg += "ERROR: Architecture parameters mismatch between checkpoint and provided arguments!\n"
+            error_msg += f"{'='*80}\n\n"
+            error_msg += "Mismatched parameters:\n"
+            
+            for mismatch in mismatches:
+                error_msg += f"  - {mismatch['param']}:\n"
+                error_msg += f"      Checkpoint value: {mismatch['checkpoint']}\n"
+                error_msg += f"      Provided value:   {mismatch['provided']}\n"
+            
+            error_msg += "\n"
+            error_msg += "This will cause the model to load weights into the wrong architecture,\n"
+            error_msg += "resulting in incorrect outputs or even crashes.\n\n"
+            error_msg += "Solutions:\n"
+            error_msg += "  1. Use the same architecture parameters as when training the model\n"
+            error_msg += "  2. Or simply omit these arguments - they will be automatically\n"
+            error_msg += "     read from the checkpoint (for checkpoints saved with arch params)\n"
+            error_msg += f"\n{'='*80}\n"
+            
+            if strict_arch_check:
+                raise ValueError(error_msg)
+            else:
+                print(f'Warning: {error_msg}')
+                print('Proceeding with provided parameters (not recommended)...')
+    
+    # 如果检查点有架构参数，优先使用检查点中的参数（用户没有显式指定的话）
+    # 这里我们假设用户如果显式指定了参数，就使用用户的参数
+    # 但实际上更好的做法是：如果检查点有架构参数，直接使用检查点的参数
+    # 这样用户就不需要手动指定这些参数了
+    
+    # 实际上，更好的做法是：如果检查点有架构参数，直接使用检查点的参数
+    # 这样用户就不需要手动指定这些参数了
+    if checkpoint_arch is not None:
+        print('\nUsing architecture parameters from checkpoint:')
+        print(f'  - bilinear: {checkpoint_arch["bilinear"]}')
+        print(f'  - use_attention: {checkpoint_arch["use_attention"]}')
+        print(f'  - use_semantic_branch: {checkpoint_arch["use_semantic_branch"]}')
+        print(f'  - num_semantic_classes: {checkpoint_arch["num_semantic_classes"]}')
+        print(f'  - use_semantic_attention: {checkpoint_arch["use_semantic_attention"]}')
+        
+        # 使用检查点中的参数
+        bilinear = checkpoint_arch['bilinear']
+        use_attention = checkpoint_arch['use_attention']
+        use_semantic_branch = checkpoint_arch['use_semantic_branch']
+        num_semantic_classes = checkpoint_arch['num_semantic_classes']
+        use_semantic_attention = checkpoint_arch['use_semantic_attention']
+    
     # 创建模型
     generator = AttentionUNetGenerator(
         n_channels=1,
@@ -122,19 +279,19 @@ def load_attention_generator(model_path, device, bilinear=True,
         use_semantic_attention=use_semantic_attention
     ).to(device)
     
-    # 加载检查点
-    checkpoint = torch.load(model_path, map_location=device)
-    
     # 加载模型权重
     if 'generator_state_dict' in checkpoint:
-        generator.load_state_dict(checkpoint['generator_state_dict'])
+        # 严格加载，确保权重参数匹配
+        generator.load_state_dict(checkpoint['generator_state_dict'], strict=True)
     else:
-        generator.load_state_dict(checkpoint)
+        # 旧格式检查点，直接加载
+        generator.load_state_dict(checkpoint, strict=True)
     
     # 设置为评估模式
     generator.eval()
     
-    print(f'Attention generator loaded from {model_path}')
+    print(f'\nAttention generator successfully loaded from {model_path}')
+    print(f'  - Model architecture parameters match: {checkpoint_arch is not None}')
     
     return generator
 

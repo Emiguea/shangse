@@ -63,10 +63,111 @@ def parse_args():
     return parser.parse_args()
 
 
-def load_generator(model_path, device, bilinear=True):
+def validate_unet_architecture(checkpoint_arch, provided_params, model_path):
+    """
+    校验 UNetGenerator 模型架构参数是否匹配
+    :param checkpoint_arch: 检查点中保存的架构参数
+    :param provided_params: 用户提供的参数
+    :param model_path: 模型路径（用于错误信息）
+    :return: (是否匹配, 不匹配的参数列表)
+    """
+    mismatches = []
+    
+    # 检查 bilinear
+    if 'bilinear' in checkpoint_arch and 'bilinear' in provided_params:
+        if checkpoint_arch['bilinear'] != provided_params['bilinear']:
+            mismatches.append({
+                'param': 'bilinear',
+                'checkpoint': checkpoint_arch['bilinear'],
+                'provided': provided_params['bilinear']
+            })
+    
+    return len(mismatches) == 0, mismatches
+
+
+def load_generator(model_path, device, bilinear=True, strict_arch_check=True):
     """
     加载训练好的生成器模型
+    同时进行架构参数校验，确保模型架构匹配
+    
+    :param model_path: 模型检查点路径
+    :param device: 计算设备
+    :param bilinear: 是否使用双线性插值
+    :param strict_arch_check: 是否严格检查架构参数（如果不匹配则抛出异常）
+    :return: 加载好的模型
     """
+    # 首先加载检查点，读取架构参数
+    checkpoint = torch.load(model_path, map_location=device)
+    
+    # 提取检查点中的架构参数（如果有）
+    checkpoint_arch = None
+    if 'model_arch_params' in checkpoint:
+        checkpoint_arch = checkpoint['model_arch_params']
+        print(f'Checkpoint model architecture: {checkpoint_arch}')
+        
+        # 检查模型类型
+        if 'model_type' in checkpoint_arch:
+            if checkpoint_arch['model_type'] not in ['UNetGenerator', 'AttentionUNetGenerator']:
+                raise ValueError(
+                    f"Model type mismatch! "
+                    f"Checkpoint contains '{checkpoint_arch['model_type']}', "
+                    f"but expected 'UNetGenerator'. "
+                    f"Please use the correct inference script for this model type."
+                )
+            elif checkpoint_arch['model_type'] == 'AttentionUNetGenerator':
+                print(f'\nWarning: This is an AttentionUNetGenerator checkpoint.')
+                print(f'Consider using inference_attention.py for full functionality.')
+    else:
+        print(f'Warning: Checkpoint {model_path} does not contain architecture parameters.')
+        print('This may be an older checkpoint. Architecture parameters cannot be verified.')
+    
+    # 收集用户提供的参数
+    provided_params = {
+        'bilinear': bilinear,
+    }
+    
+    print(f'Provided architecture parameters: {provided_params}')
+    
+    # 校验架构参数（如果检查点有架构参数）
+    if checkpoint_arch is not None:
+        is_match, mismatches = validate_unet_architecture(
+            checkpoint_arch, provided_params, model_path
+        )
+        
+        if not is_match:
+            error_msg = f"\n{'='*80}\n"
+            error_msg += "ERROR: Architecture parameters mismatch between checkpoint and provided arguments!\n"
+            error_msg += f"{'='*80}\n\n"
+            error_msg += "Mismatched parameters:\n"
+            
+            for mismatch in mismatches:
+                error_msg += f"  - {mismatch['param']}:\n"
+                error_msg += f"      Checkpoint value: {mismatch['checkpoint']}\n"
+                error_msg += f"      Provided value:   {mismatch['provided']}\n"
+            
+            error_msg += "\n"
+            error_msg += "This will cause the model to load weights into the wrong architecture,\n"
+            error_msg += "resulting in incorrect outputs or even crashes.\n\n"
+            error_msg += "Solutions:\n"
+            error_msg += "  1. Use the same architecture parameters as when training the model\n"
+            error_msg += "  2. Or simply omit these arguments - they will be automatically\n"
+            error_msg += "     read from the checkpoint (for checkpoints saved with arch params)\n"
+            error_msg += f"\n{'='*80}\n"
+            
+            if strict_arch_check:
+                raise ValueError(error_msg)
+            else:
+                print(f'Warning: {error_msg}')
+                print('Proceeding with provided parameters (not recommended)...')
+    
+    # 如果检查点有架构参数，优先使用检查点中的参数
+    if checkpoint_arch is not None:
+        print('\nUsing architecture parameters from checkpoint:')
+        print(f'  - bilinear: {checkpoint_arch["bilinear"]}')
+        
+        # 使用检查点中的参数
+        bilinear = checkpoint_arch['bilinear']
+    
     # 创建模型
     generator = UNetGenerator(
         n_channels=1,
@@ -74,20 +175,19 @@ def load_generator(model_path, device, bilinear=True):
         bilinear=bilinear
     ).to(device)
     
-    # 加载检查点
-    checkpoint = torch.load(model_path, map_location=device)
-    
     # 加载模型权重
     if 'generator_state_dict' in checkpoint:
-        generator.load_state_dict(checkpoint['generator_state_dict'])
+        # 严格加载，确保权重参数匹配
+        generator.load_state_dict(checkpoint['generator_state_dict'], strict=True)
     else:
-        # 假设检查点直接是模型权重
-        generator.load_state_dict(checkpoint)
+        # 旧格式检查点，直接加载
+        generator.load_state_dict(checkpoint, strict=True)
     
     # 设置为评估模式
     generator.eval()
     
-    print(f'Model loaded from {model_path}')
+    print(f'\nModel successfully loaded from {model_path}')
+    print(f'  - Model architecture parameters match: {checkpoint_arch is not None}')
     
     return generator
 
