@@ -764,3 +764,502 @@ class AttentionColorizationLoss(nn.Module):
         }
         
         return total_loss, loss_components
+
+
+class StyleLoss(nn.Module):
+    """
+    风格损失函数
+    使用Gram矩阵计算风格损失，用于保持老照片年代质感，防止过度饱和
+    
+    风格损失通过计算特征图的Gram矩阵来捕获图像的风格信息：
+    - Gram矩阵的元素表示特征图之间的相关性
+    - 较小的风格损失表示生成图像与真实图像风格相似
+    """
+    
+    def __init__(self, device=None):
+        """
+        初始化风格损失函数
+        :param device: 计算设备
+        """
+        super(StyleLoss, self).__init__()
+        
+        if device is None:
+            device = Config.DEVICE
+        self.device = device
+        
+        # 加载预训练的VGG19模型
+        vgg = models.vgg19(weights=VGG19_Weights.IMAGENET1K_V1).features
+        
+        # 用于风格损失的层（通常使用较浅层）
+        # relu1_1, relu2_1, relu3_1, relu4_1, relu5_1
+        self.feature_layer_indices = {
+            1: 'relu1_1',
+            6: 'relu2_1',
+            11: 'relu3_1',
+            20: 'relu4_1',
+            29: 'relu5_1'
+        }
+        
+        # 保存VGG模型
+        self.vgg = vgg
+        
+        # 冻结VGG模型的参数
+        for param in self.vgg.parameters():
+            param.requires_grad = False
+        
+        # 将模型设置为评估模式
+        self.vgg.eval()
+        
+        # VGG的预处理参数
+        self.register_buffer('mean', torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))
+        self.register_buffer('std', torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1))
+        
+        # 各层的权重（浅层权重较高，因为浅层包含更多纹理和风格信息）
+        self.layer_weights = {
+            'relu1_1': 1.0 / 4,
+            'relu2_1': 1.0 / 4,
+            'relu3_1': 1.0 / 4,
+            'relu4_1': 1.0 / 4,
+            'relu5_1': 1.0 / 8
+        }
+    
+    def preprocess(self, x):
+        """
+        预处理图像，使其符合VGG的输入要求
+        :param x: 输入图像，范围[-1, 1]
+        :return: 预处理后的图像
+        """
+        # 归一化到[0, 1]
+        x = (x + 1.0) / 2.0
+        
+        # 标准化
+        x = (x - self.mean) / self.std
+        
+        return x
+    
+    def gram_matrix(self, x):
+        """
+        计算Gram矩阵
+        :param x: 特征图 [B, C, H, W]
+        :return: Gram矩阵 [B, C, C]
+        """
+        batch_size, channels, height, width = x.size()
+        
+        # 将特征图展平为 [B, C, H*W]
+        features = x.view(batch_size, channels, height * width)
+        
+        # 计算Gram矩阵 G = F * F^T
+        gram = torch.bmm(features, features.transpose(1, 2))
+        
+        # 归一化（除以元素数量）
+        gram = gram / (channels * height * width)
+        
+        return gram
+    
+    def extract_features(self, x):
+        """
+        逐层前向传播，在指定层提取特征
+        :param x: 输入图像（已预处理）
+        :return: 包含各层特征的字典
+        """
+        features = {}
+        
+        # 逐层前向传播
+        for layer_idx, layer in enumerate(self.vgg):
+            x = layer(x)
+            
+            # 检查是否是需要提取特征的层
+            if layer_idx in self.feature_layer_indices:
+                layer_name = self.feature_layer_indices[layer_idx]
+                features[layer_name] = x
+        
+        return features
+    
+    def forward(self, fake_image, real_image):
+        """
+        计算风格损失
+        :param fake_image: 生成的图像
+        :param real_image: 真实的图像
+        :return: 风格损失值和各层损失组件
+        """
+        # 预处理图像
+        fake_image = self.preprocess(fake_image)
+        real_image = self.preprocess(real_image)
+        
+        # 提取各层特征
+        fake_features = self.extract_features(fake_image)
+        real_features = self.extract_features(real_image)
+        
+        # 计算各层的风格损失
+        total_loss = 0.0
+        loss_components = {}
+        
+        for layer_name, weight in self.layer_weights.items():
+            # 获取特征
+            fake_feat = fake_features[layer_name]
+            real_feat = real_features[layer_name]
+            
+            # 计算Gram矩阵
+            fake_gram = self.gram_matrix(fake_feat)
+            real_gram = self.gram_matrix(real_feat)
+            
+            # 计算MSE损失
+            loss = F.mse_loss(fake_gram, real_gram)
+            
+            # 应用权重
+            weighted_loss = loss * weight
+            total_loss += weighted_loss
+            
+            # 记录损失
+            loss_components[layer_name] = {
+                'loss': loss.item(),
+                'weighted_loss': weighted_loss.item()
+            }
+        
+        loss_components['total'] = total_loss.item()
+        
+        return total_loss, loss_components
+
+
+class SkinColorConsistencyLoss(nn.Module):
+    """
+    肤色一致性损失函数
+    专门针对肤色区域计算损失，防止人脸出现青紫偏色
+    
+    原理：
+    1. 基于LAB颜色空间，人脸肤色有特定的AB值范围
+    2. 对肤色区域，惩罚偏离合理肤色范围的颜色
+    3. 使用语义分割或颜色阈值检测肤色区域
+    
+    典型人脸肤色范围（LAB颜色空间）：
+    - L通道：通常在40-80之间
+    - A通道（红-绿轴）：通常在10-40之间（偏红）
+    - B通道（黄-蓝轴）：通常在5-25之间（偏黄）
+    """
+    
+    def __init__(self, device=None, use_semantic_mask=True):
+        """
+        初始化肤色一致性损失函数
+        :param device: 计算设备
+        :param use_semantic_mask: 是否使用语义分割掩码（如果为False，使用颜色阈值）
+        """
+        super(SkinColorConsistencyLoss, self).__init__()
+        
+        if device is None:
+            device = Config.DEVICE
+        self.device = device
+        
+        self.use_semantic_mask = use_semantic_mask
+        
+        # LAB颜色空间中的肤色范围（基于统计）
+        # 这些值是从大量人脸图像中统计得到的
+        self.register_buffer('skin_a_mean', torch.tensor(18.0))  # A通道均值
+        self.register_buffer('skin_a_std', torch.tensor(8.0))   # A通道标准差
+        self.register_buffer('skin_b_mean', torch.tensor(12.0))  # B通道均值
+        self.register_buffer('skin_b_std', torch.tensor(6.0))   # B通道标准差
+        
+        # 合理肤色的AB值范围
+        # A通道：通常在 5-30 之间（偏红）
+        # B通道：通常在 0-20 之间（偏黄）
+        # 注意：这里的AB值是指原始LAB空间的值（不是归一化后的）
+        # 原始LAB范围：A: [-128, 127], B: [-128, 127]
+        
+        # 原始LAB空间中的肤色合理范围
+        self.register_buffer('a_min', torch.tensor(5.0))
+        self.register_buffer('a_max', torch.tensor(30.0))
+        self.register_buffer('b_min', torch.tensor(0.0))
+        self.register_buffer('b_max', torch.tensor(20.0))
+        
+        # L1损失
+        self.l1_loss = nn.L1Loss(reduction='none')
+    
+    def detect_skin_by_color(self, ab_channels, l_channel=None):
+        """
+        基于颜色阈值检测肤色区域
+        :param ab_channels: AB通道 [B, 2, H, W]，范围[-1, 1]（归一化后）
+        :param l_channel: L通道 [B, 1, H, W]，范围[-1, 1]（归一化后）
+        :return: 肤色掩码 [B, 1, H, W]，值为0-1
+        """
+        batch_size, _, H, W = ab_channels.size()
+        
+        # 将归一化的AB通道转换为原始LAB空间
+        # 原始LAB范围：A: [-128, 127], B: [-128, 127]
+        # 归一化到[-1, 1]，所以需要转换
+        a_orig = ab_channels[:, 0:1, :, :] * 127.5  # [-127.5, 127.5]
+        b_orig = ab_channels[:, 1:2, :, :] * 127.5
+        
+        # 基于AB值的肤色检测
+        # 人脸通常：A > 10（偏红），B > 0（偏黄）
+        # 且 A 和 B 都在合理范围内
+        
+        # 创建掩码
+        # A通道条件：5 < A < 30
+        a_mask = (a_orig > self.a_min) & (a_orig < self.a_max)
+        
+        # B通道条件：0 < B < 20
+        b_mask = (b_orig > self.b_min) & (b_orig < self.b_max)
+        
+        # 组合条件
+        skin_mask = a_mask & b_mask
+        
+        # 如果有L通道，使用L通道过滤
+        if l_channel is not None:
+            # L通道归一化后是[-1, 1]，原始L范围是[0, 100]
+            l_orig = (l_channel + 1.0) / 2.0 * 100.0  # [0, 100]
+            
+            # 人脸L通道通常在 40-80 之间
+            l_mask = (l_orig > 40.0) & (l_orig < 80.0)
+            skin_mask = skin_mask & l_mask
+        
+        # 转换为float类型
+        skin_mask = skin_mask.float()
+        
+        return skin_mask
+    
+    def get_skin_mask(self, ab_channels, l_channel=None, semantic_probs=None):
+        """
+        获取肤色区域掩码
+        :param ab_channels: AB通道
+        :param l_channel: L通道（可选）
+        :param semantic_probs: 语义概率图（可选）
+        :return: 肤色掩码
+        """
+        if self.use_semantic_mask and semantic_probs is not None:
+            # 使用语义分割的人脸区域（类别索引3）
+            skin_mask = semantic_probs[:, 3:4, :, :]  # [B, 1, H, W]
+        else:
+            # 使用颜色阈值检测
+            skin_mask = self.detect_skin_by_color(ab_channels, l_channel)
+        
+        return skin_mask
+    
+    def forward(self, fake_ab, real_ab=None, l_channel=None, semantic_probs=None):
+        """
+        计算肤色一致性损失
+        :param fake_ab: 生成的AB通道 [B, 2, H, W]，范围[-1, 1]
+        :param real_ab: 真实的AB通道 [B, 2, H, W]，范围[-1, 1]（可选）
+        :param l_channel: L通道 [B, 1, H, W]，范围[-1, 1]（可选）
+        :param semantic_probs: 语义概率图 [B, C, H, W]（可选）
+        :return: 肤色一致性损失值和损失组件
+        """
+        batch_size, _, H, W = fake_ab.size()
+        
+        # 获取肤色掩码
+        skin_mask = self.get_skin_mask(fake_ab, l_channel, semantic_probs)
+        
+        # 计算肤色区域的比例
+        skin_area = torch.sum(skin_mask, dim=(1, 2, 3)) / (H * W)  # [B]
+        has_skin = skin_area > 0.01  # 是否有足够的肤色区域
+        
+        # 损失组件
+        loss_components = {
+            'skin_area_ratio': skin_area.mean().item(),
+            'has_skin': has_skin.float().mean().item()
+        }
+        
+        # 如果没有足够的肤色区域，返回0损失
+        if not torch.any(has_skin):
+            zero_loss = torch.tensor(0.0, device=fake_ab.device)
+            loss_components['total'] = 0.0
+            return zero_loss, loss_components
+        
+        # ========== 损失1：与真实肤色的L1损失（如果有真实值） ==========
+        loss_l1_skin = torch.tensor(0.0, device=fake_ab.device)
+        if real_ab is not None:
+            # 计算L1损失
+            pixel_loss = self.l1_loss(fake_ab, real_ab)  # [B, 2, H, W]
+            pixel_loss = torch.mean(pixel_loss, dim=1, keepdim=True)  # [B, 1, H, W]
+            
+            # 应用肤色掩码
+            masked_loss = pixel_loss * skin_mask
+            
+            # 计算平均损失（只在肤色区域）
+            skin_pixels = torch.sum(skin_mask, dim=(1, 2, 3))  # [B]
+            valid_mask = skin_pixels > 0
+            
+            if torch.any(valid_mask):
+                loss_l1_skin = torch.sum(masked_loss, dim=(1, 2, 3))[valid_mask] / skin_pixels[valid_mask]
+                loss_l1_skin = torch.mean(loss_l1_skin)
+            else:
+                loss_l1_skin = torch.tensor(0.0, device=fake_ab.device)
+        
+        # ========== 损失2：偏离合理肤色范围的惩罚 ==========
+        # 将归一化的AB通道转换为原始LAB空间
+        a_orig = fake_ab[:, 0:1, :, :] * 127.5  # [-127.5, 127.5]
+        b_orig = fake_ab[:, 1:2, :, :] * 127.5
+        
+        # 计算超出合理范围的惩罚
+        # A通道惩罚：低于5或高于30
+        a_penalty_low = F.relu(self.a_min - a_orig)  # A < 5时的惩罚
+        a_penalty_high = F.relu(a_orig - self.a_max)  # A > 30时的惩罚
+        a_penalty = a_penalty_low + a_penalty_high
+        
+        # B通道惩罚：低于0或高于20
+        b_penalty_low = F.relu(self.b_min - b_orig)  # B < 0时的惩罚
+        b_penalty_high = F.relu(b_orig - self.b_max)  # B > 20时的惩罚
+        b_penalty = b_penalty_low + b_penalty_high
+        
+        # 总范围惩罚
+        range_penalty = (a_penalty + b_penalty) / 2.0  # 平均
+        
+        # 应用肤色掩码
+        masked_range_penalty = range_penalty * skin_mask
+        
+        # 计算平均惩罚
+        skin_pixels = torch.sum(skin_mask, dim=(1, 2, 3))
+        valid_mask = skin_pixels > 0
+        
+        if torch.any(valid_mask):
+            loss_range = torch.sum(masked_range_penalty, dim=(1, 2, 3))[valid_mask] / skin_pixels[valid_mask]
+            loss_range = torch.mean(loss_range)
+        else:
+            loss_range = torch.tensor(0.0, device=fake_ab.device)
+        
+        # 归一化范围损失（除以128，使其与L1损失在相似的数量级）
+        loss_range = loss_range / 128.0
+        
+        # ========== 总损失 ==========
+        # 如果有真实值，使用L1损失 + 范围惩罚
+        # 如果没有真实值，只使用范围惩罚
+        if real_ab is not None:
+            total_loss = loss_l1_skin + 0.5 * loss_range
+        else:
+            total_loss = loss_range
+        
+        # 记录损失组件
+        loss_components['l1_skin'] = loss_l1_skin.item() if isinstance(loss_l1_skin, torch.Tensor) else loss_l1_skin
+        loss_components['range_penalty'] = loss_range.item() if isinstance(loss_range, torch.Tensor) else loss_range
+        loss_components['total'] = total_loss.item() if isinstance(total_loss, torch.Tensor) else total_loss
+        
+        return total_loss, loss_components
+
+
+class EnhancedColorizationLoss(nn.Module):
+    """
+    增强型图像上色综合损失函数
+    组合了：
+    - Lab空间L1损失（约束色彩数值精确性）
+    - 感知损失
+    - 风格损失（Gram矩阵，保持老照片年代质感）
+    - 肤色一致性损失（防止人脸青紫偏色）
+    - 对抗损失
+    """
+    
+    def __init__(self, lambda_l1=Config.LAMBDA_L1, 
+                 lambda_perceptual=Config.LAMBDA_PERCEPTUAL,
+                 lambda_style=10.0,
+                 lambda_skin=5.0,
+                 lambda_adversarial=Config.LAMBDA_ADVERSARIAL,
+                 device=None):
+        """
+        初始化增强型综合损失函数
+        :param lambda_l1: L1损失权重
+        :param lambda_perceptual: 感知损失权重
+        :param lambda_style: 风格损失权重
+        :param lambda_skin: 肤色一致性损失权重
+        :param lambda_adversarial: 对抗损失权重
+        :param device: 计算设备
+        """
+        super(EnhancedColorizationLoss, self).__init__()
+        
+        self.lambda_l1 = lambda_l1
+        self.lambda_perceptual = lambda_perceptual
+        self.lambda_style = lambda_style
+        self.lambda_skin = lambda_skin
+        self.lambda_adversarial = lambda_adversarial
+        
+        # 初始化各损失函数
+        self.l1_loss = L1Loss()
+        self.perceptual_loss = PerceptualLoss(device=device)
+        self.style_loss = StyleLoss(device=device)
+        self.skin_loss = SkinColorConsistencyLoss(device=device)
+        self.gan_loss = GANLoss(gan_mode='lsgan')
+    
+    def to(self, device):
+        """
+        移动到指定设备
+        """
+        super(EnhancedColorizationLoss, self).to(device)
+        self.skin_loss = self.skin_loss.to(device)
+        return self
+    
+    def compute_generator_loss(self, fake_ab, real_ab, l_channel, 
+                                discriminator, fake_image, real_image,
+                                semantic_probs=None):
+        """
+        计算生成器的总损失
+        :param fake_ab: 生成的AB通道
+        :param real_ab: 真实的AB通道
+        :param l_channel: L通道
+        :param discriminator: 判别器模型
+        :param fake_image: 生成的完整RGB图像
+        :param real_image: 真实的完整RGB图像
+        :param semantic_probs: 语义概率图（可选，用于肤色检测）
+        :return: 总损失值和各损失组件的字典
+        """
+        loss_components = {}
+        
+        # 1. Lab空间L1损失（约束色彩数值精确性）
+        loss_l1 = self.l1_loss(fake_ab, real_ab)
+        loss_components['l1'] = loss_l1.item()
+        
+        # 2. 感知损失
+        loss_perceptual, _, _ = self.perceptual_loss(fake_image, real_image)
+        loss_components['perceptual'] = loss_perceptual.item()
+        
+        # 3. 风格损失（Gram矩阵，保持老照片年代质感）
+        loss_style, style_loss_details = self.style_loss(fake_image, real_image)
+        loss_components['style'] = loss_style.item()
+        loss_components['style_details'] = style_loss_details
+        
+        # 4. 肤色一致性损失（防止人脸青紫偏色）
+        loss_skin, skin_loss_details = self.skin_loss(
+            fake_ab, real_ab, l_channel, semantic_probs
+        )
+        loss_components['skin'] = loss_skin.item()
+        loss_components['skin_details'] = skin_loss_details
+        
+        # 5. 对抗损失
+        fake_AB = torch.cat([l_channel, fake_ab], dim=1)
+        pred_fake = discriminator(fake_AB)
+        loss_gan = self.gan_loss(pred_fake, target_is_real=True)
+        loss_components['adversarial'] = loss_gan.item()
+        
+        # 计算总损失
+        total_loss = (
+            self.lambda_l1 * loss_l1 +
+            self.lambda_perceptual * loss_perceptual +
+            self.lambda_style * loss_style +
+            self.lambda_skin * loss_skin +
+            self.lambda_adversarial * loss_gan
+        )
+        
+        loss_components['total'] = total_loss.item()
+        
+        return total_loss, loss_components
+    
+    def compute_discriminator_loss(self, fake_ab, real_ab, l_channel, discriminator):
+        """
+        计算判别器的总损失
+        """
+        # 拼接L通道和真实的AB通道
+        real_AB = torch.cat([l_channel, real_ab], dim=1)
+        pred_real = discriminator(real_AB)
+        loss_real = self.gan_loss(pred_real, target_is_real=True)
+        
+        # 拼接L通道和生成的AB通道
+        fake_AB = torch.cat([l_channel, fake_ab], dim=1)
+        pred_fake = discriminator(fake_AB.detach())  # 不更新生成器的梯度
+        loss_fake = self.gan_loss(pred_fake, target_is_real=False)
+        
+        # 总损失
+        total_loss = (loss_real + loss_fake) * 0.5
+        
+        # 整理各损失组件
+        loss_components = {
+            'total': total_loss.item(),
+            'real': loss_real.item(),
+            'fake': loss_fake.item()
+        }
+        
+        return total_loss, loss_components

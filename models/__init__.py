@@ -1,5 +1,8 @@
 from .generator import UNetGenerator
-from .discriminator import PatchDiscriminator
+from .discriminator import (
+    PatchDiscriminator, NLayerDiscriminator,
+    SpectralNormPatchDiscriminator, SpectralNormNLayerDiscriminator
+)
 from .attention_generator import AttentionUNetGenerator
 from .attention import (
     ChannelAttention, SpatialAttention, CBAM, SelfAttention,
@@ -9,7 +12,9 @@ from .attention import (
 )
 
 __all__ = [
-    'UNetGenerator', 'PatchDiscriminator', 'AttentionUNetGenerator',
+    'UNetGenerator', 'PatchDiscriminator', 'NLayerDiscriminator',
+    'SpectralNormPatchDiscriminator', 'SpectralNormNLayerDiscriminator',
+    'AttentionUNetGenerator',
     'ChannelAttention', 'SpatialAttention', 'CBAM', 'SelfAttention',
     'SemanticAwareAttention', 'SemanticSegmentationHead',
     'SEMANTIC_CLASSES', 'SEMANTIC_COLORS',
