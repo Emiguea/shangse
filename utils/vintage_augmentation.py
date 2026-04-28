@@ -10,6 +10,11 @@
 5. 银盐颗粒 (Film Grain) - 模拟胶片的颗粒感
 6. 亮度变化 (Brightness Variation) - 模拟曝光问题
 7. 色彩偏移 (Color Shift) - 模拟胶片色彩老化
+
+【重要】可复现性说明：
+- 默认情况下使用随机顺序，这会产生多样化的训练数据
+- 如需可复现结果，可通过 seed 参数设置随机种子
+- 推荐的固定退化顺序：色彩偏移 → 棕褐色调 → 亮度变化 → 对比度衰减 → 高斯模糊 → 银盐颗粒 → 椒盐噪声
 """
 
 import random
@@ -24,13 +29,46 @@ class VintageAugmentation:
     老照片退化模拟增强器
     对彩色图像应用各种随机退化，模拟真实老照片的效果
     
+    【可复现性】
+    - 通过 seed 参数可以实现确定性的随机退化
+    - 当 apply_random_order=False 时，使用固定的退化顺序
+    
     使用方式：
+        >>> # 随机模式（默认）
         >>> augmenter = VintageAugmentation(enable_all=True)
-        >>> # 对彩色图像应用退化
         >>> degraded_image = augmenter.apply_degradations(color_image)
-        >>> # 然后转换为灰度（可选，取决于训练策略）
-        >>> gray_image = augmenter.to_grayscale(degraded_image)
+        >>> 
+        >>> # 确定性模式（可复现）
+        >>> augmenter = VintageAugmentation(enable_all=True, seed=42)
+        >>> # 或在调用时指定
+        >>> degraded_image = augmenter.apply_degradations(color_image, seed=42)
     """
+    
+    # 推荐的固定退化顺序（从物理角度合理）
+    # 1. 色彩相关（胶片老化的化学反应）
+    # 2. 对比度/亮度（年代久远的褪色）
+    # 3. 模糊（清晰度下降）
+    # 4. 噪声（胶片损坏、颗粒感）
+    RECOMMENDED_ORDER = [
+        'color_shift',   # 色彩偏移（胶片色彩老化）
+        'sepia',         # 棕褐色调（泛黄）
+        'brightness',    # 亮度变化（曝光问题）
+        'contrast',      # 对比度衰减（褪色）
+        'blur',          # 高斯模糊（清晰度下降）
+        'grain',         # 银盐颗粒（胶片颗粒）
+        'noise',         # 椒盐噪声（胶片损坏）
+    ]
+    
+    # 退化名称到显示名称的映射
+    DEGRADATION_NAMES = {
+        'blur': '高斯模糊',
+        'noise': '椒盐噪声',
+        'contrast': '对比度衰减',
+        'sepia': '棕褐色调',
+        'grain': '银盐颗粒',
+        'brightness': '亮度变化',
+        'color_shift': '色彩偏移',
+    }
     
     def __init__(self, 
                  enable_gaussian_blur=True,
@@ -64,7 +102,10 @@ class VintageAugmentation:
                  grain_intensity_max=40,
                  brightness_factor_min=0.7,
                  brightness_factor_max=1.3,
-                 color_shift_range=20):
+                 color_shift_range=20,
+                 
+                 # 可复现性参数
+                 seed=None):
         """
         初始化老照片退化增强器
         
@@ -92,6 +133,8 @@ class VintageAugmentation:
         :param grain_intensity_min/max: 银盐颗粒强度范围
         :param brightness_factor_min/max: 亮度因子范围
         :param color_shift_range: 色彩偏移范围（每个通道）
+        
+        :param seed: 随机种子，用于可复现的结果。如果为None，使用全局随机状态。
         """
         # 如果启用所有退化
         if enable_all:
@@ -135,16 +178,40 @@ class VintageAugmentation:
         self.brightness_factor_min = brightness_factor_min
         self.brightness_factor_max = brightness_factor_max
         self.color_shift_range = color_shift_range
+        
+        # 随机种子和随机数生成器（用于可复现性）
+        self._seed = seed
+        if seed is not None:
+            self._rng = random.Random(seed)
+        else:
+            self._rng = None  # 使用全局随机状态
     
-    def gaussian_blur(self, image, sigma=None):
+    def _get_rng(self, seed=None):
+        """
+        获取随机数生成器
+        :param seed: 可选的临时种子。如果为None，使用实例的rng或全局随机状态。
+        :return: 随机数生成器对象
+        """
+        if seed is not None:
+            return random.Random(seed)
+        elif self._rng is not None:
+            return self._rng
+        else:
+            # 使用全局random模块（保持向后兼容）
+            return random
+    
+    def gaussian_blur(self, image, sigma=None, seed=None):
         """
         应用高斯模糊
         :param image: PIL Image 对象
         :param sigma: 模糊标准差，如果为None则随机选择
+        :param seed: 可选的随机种子（覆盖全局设置）
         :return: 模糊后的图像
         """
+        rng = self._get_rng(seed)
+        
         if sigma is None:
-            sigma = random.uniform(self.blur_sigma_min, self.blur_sigma_max)
+            sigma = rng.uniform(self.blur_sigma_min, self.blur_sigma_max)
         
         # 计算kernel大小 (通常为 2*ceil(3*sigma) + 1)
         kernel_size = int(2 * np.ceil(3 * sigma) + 1)
@@ -153,27 +220,33 @@ class VintageAugmentation:
         
         return image.filter(ImageFilter.GaussianBlur(radius=sigma))
     
-    def salt_pepper_noise(self, image, density=None):
+    def salt_pepper_noise(self, image, density=None, seed=None):
         """
         应用椒盐噪声
         :param image: PIL Image 对象
         :param density: 噪声密度（0-1），如果为None则随机选择
+        :param seed: 可选的随机种子（覆盖全局设置）
         :return: 添加噪声后的图像
         """
+        rng = self._get_rng(seed)
+        
         if density is None:
-            density = random.uniform(self.noise_density_min, self.noise_density_max)
+            density = rng.uniform(self.noise_density_min, self.noise_density_max)
         
         # 转换为numpy数组
         img_array = np.array(image)
         h, w = img_array.shape[:2]
         
+        # 使用rng生成随机种子，然后设置numpy的随机状态
+        rng_state = np.random.RandomState(rng.randint(0, 2**32 - 1))
+        
         # 生成盐噪声（白色）
-        salt_mask = np.random.choice([0, 1], size=(h, w), p=[1-density/2, density/2])
-        salt_mask = salt_mask.astype(bool)
+        salt_rand = rng_state.rand(h, w)
+        salt_mask = salt_rand < density / 2
         
         # 生成椒噪声（黑色）
-        pepper_mask = np.random.choice([0, 1], size=(h, w), p=[1-density/2, density/2])
-        pepper_mask = pepper_mask.astype(bool)
+        pepper_rand = rng_state.rand(h, w)
+        pepper_mask = pepper_rand < density / 2
         
         # 应用噪声
         if len(img_array.shape) == 3:
@@ -187,20 +260,23 @@ class VintageAugmentation:
         
         return Image.fromarray(img_array)
     
-    def reduce_contrast(self, image, factor=None):
+    def reduce_contrast(self, image, factor=None, seed=None):
         """
         降低对比度
         :param image: PIL Image 对象
         :param factor: 对比度因子（0-1），如果为None则随机选择
+        :param seed: 可选的随机种子（覆盖全局设置）
         :return: 对比度降低后的图像
         """
+        rng = self._get_rng(seed)
+        
         if factor is None:
-            factor = random.uniform(self.contrast_factor_min, self.contrast_factor_max)
+            factor = rng.uniform(self.contrast_factor_min, self.contrast_factor_max)
         
         enhancer = ImageEnhance.Contrast(image)
         return enhancer.enhance(factor)
     
-    def sepia_tone(self, image, intensity=None):
+    def sepia_tone(self, image, intensity=None, seed=None):
         """
         应用棕褐色调（Sepia Tone）
         模拟老照片特有的泛黄/棕褐色调
@@ -212,10 +288,13 @@ class VintageAugmentation:
         
         :param image: PIL Image 对象
         :param intensity: 棕褐色调强度（0-1），如果为None则随机选择
+        :param seed: 可选的随机种子（覆盖全局设置）
         :return: 应用棕褐色调后的图像
         """
+        rng = self._get_rng(seed)
+        
         if intensity is None:
-            intensity = random.uniform(self.sepia_intensity_min, self.sepia_intensity_max)
+            intensity = rng.uniform(self.sepia_intensity_min, self.sepia_intensity_max)
         
         # 转换为numpy数组
         img_array = np.array(image, dtype=np.float32)
@@ -241,24 +320,30 @@ class VintageAugmentation:
         
         return Image.fromarray(sepia_image)
     
-    def film_grain(self, image, intensity=None):
+    def film_grain(self, image, intensity=None, seed=None):
         """
         应用银盐颗粒（Film Grain）
         模拟胶片的颗粒感
         
         :param image: PIL Image 对象
         :param intensity: 颗粒强度，如果为None则随机选择
+        :param seed: 可选的随机种子（覆盖全局设置）
         :return: 添加颗粒后的图像
         """
+        rng = self._get_rng(seed)
+        
         if intensity is None:
-            intensity = random.uniform(self.grain_intensity_min, self.grain_intensity_max)
+            intensity = rng.uniform(self.grain_intensity_min, self.grain_intensity_max)
         
         # 转换为numpy数组
         img_array = np.array(image, dtype=np.float32)
         h, w = img_array.shape[:2]
         
+        # 使用rng生成随机种子，然后设置numpy的随机状态
+        rng_state = np.random.RandomState(rng.randint(0, 2**32 - 1))
+        
         # 生成随机噪声
-        noise = np.random.normal(0, intensity, (h, w, 3) if len(img_array.shape) == 3 else (h, w))
+        noise = rng_state.normal(0, intensity, (h, w, 3) if len(img_array.shape) == 3 else (h, w))
         
         # 应用噪声
         grain_image = img_array + noise
@@ -268,28 +353,34 @@ class VintageAugmentation:
         
         return Image.fromarray(grain_image)
     
-    def adjust_brightness(self, image, factor=None):
+    def adjust_brightness(self, image, factor=None, seed=None):
         """
         调整亮度
         :param image: PIL Image 对象
         :param factor: 亮度因子，如果为None则随机选择
+        :param seed: 可选的随机种子（覆盖全局设置）
         :return: 调整亮度后的图像
         """
+        rng = self._get_rng(seed)
+        
         if factor is None:
-            factor = random.uniform(self.brightness_factor_min, self.brightness_factor_max)
+            factor = rng.uniform(self.brightness_factor_min, self.brightness_factor_max)
         
         enhancer = ImageEnhance.Brightness(image)
         return enhancer.enhance(factor)
     
-    def color_shift(self, image, shift_range=None):
+    def color_shift(self, image, shift_range=None, seed=None):
         """
         应用色彩偏移
         模拟胶片色彩老化导致的颜色偏移
         
         :param image: PIL Image 对象
         :param shift_range: 色彩偏移范围（每个通道），如果为None则使用默认值
+        :param seed: 可选的随机种子（覆盖全局设置）
         :return: 应用色彩偏移后的图像
         """
+        rng = self._get_rng(seed)
+        
         if shift_range is None:
             shift_range = self.color_shift_range
         
@@ -297,9 +388,9 @@ class VintageAugmentation:
         img_array = np.array(image, dtype=np.float32)
         
         # 生成随机偏移
-        r_shift = random.randint(-shift_range, shift_range)
-        g_shift = random.randint(-shift_range, shift_range)
-        b_shift = random.randint(-shift_range, shift_range)
+        r_shift = rng.randint(-shift_range, shift_range + 1)
+        g_shift = rng.randint(-shift_range, shift_range + 1)
+        b_shift = rng.randint(-shift_range, shift_range + 1)
         
         # 应用偏移
         if len(img_array.shape) == 3:
@@ -323,13 +414,22 @@ class VintageAugmentation:
         gray = image.convert('L')
         return Image.merge('RGB', (gray, gray, gray))
     
-    def apply_degradations(self, image, apply_random_order=True):
+    def apply_degradations(self, image, apply_random_order=True, seed=None, 
+                          return_applied_info=False):
         """
         对图像应用随机退化组合
         
+        【可复现性】
+        - 如果在初始化时指定了 seed，或调用时指定了 seed，结果是可复现的
+        - 如果 apply_random_order=False，使用推荐的固定顺序
+        
         :param image: PIL Image 对象（彩色）
         :param apply_random_order: 是否随机应用退化顺序
-        :return: 应用退化后的图像
+            - True: 随机顺序（多样化训练数据）
+            - False: 使用推荐的固定顺序（色彩偏移→棕褐色调→亮度变化→对比度衰减→高斯模糊→银盐颗粒→椒盐噪声）
+        :param seed: 可选的随机种子（覆盖全局设置）
+        :param return_applied_info: 是否返回应用的退化信息
+        :return: 应用退化后的图像，或 (图像, 退化信息字典)
         """
         # 确保是RGB模式
         if image.mode != 'RGB':
@@ -337,52 +437,110 @@ class VintageAugmentation:
         
         degraded = image.copy()
         
+        # 获取随机数生成器
+        rng = self._get_rng(seed)
+        
+        # 记录应用的退化（用于调试和分析）
+        applied_degradations = []
+        
         # 确定要应用的退化列表
-        degradations = []
+        # 使用字典存储，方便按推荐顺序排序
+        selected_degradations = {}
         
-        if self.enable_gaussian_blur and random.random() < self.blur_prob:
-            degradations.append(('blur', lambda img: self.gaussian_blur(img)))
+        if self.enable_color_shift and rng.random() < self.color_shift_prob:
+            selected_degradations['color_shift'] = lambda img, s=rng.getstate(): self.color_shift(img)
+            applied_degradations.append('色彩偏移')
         
-        if self.enable_salt_pepper and random.random() < self.noise_prob:
-            degradations.append(('noise', lambda img: self.salt_pepper_noise(img)))
+        if self.enable_sepia and rng.random() < self.sepia_prob:
+            selected_degradations['sepia'] = lambda img, s=rng.getstate(): self.sepia_tone(img)
+            applied_degradations.append('棕褐色调')
         
-        if self.enable_contrast and random.random() < self.contrast_prob:
-            degradations.append(('contrast', lambda img: self.reduce_contrast(img)))
+        if self.enable_brightness and rng.random() < self.brightness_prob:
+            selected_degradations['brightness'] = lambda img, s=rng.getstate(): self.adjust_brightness(img)
+            applied_degradations.append('亮度变化')
         
-        if self.enable_sepia and random.random() < self.sepia_prob:
-            degradations.append(('sepia', lambda img: self.sepia_tone(img)))
+        if self.enable_contrast and rng.random() < self.contrast_prob:
+            selected_degradations['contrast'] = lambda img, s=rng.getstate(): self.reduce_contrast(img)
+            applied_degradations.append('对比度衰减')
         
-        if self.enable_film_grain and random.random() < self.grain_prob:
-            degradations.append(('grain', lambda img: self.film_grain(img)))
+        if self.enable_gaussian_blur and rng.random() < self.blur_prob:
+            selected_degradations['blur'] = lambda img, s=rng.getstate(): self.gaussian_blur(img)
+            applied_degradations.append('高斯模糊')
         
-        if self.enable_brightness and random.random() < self.brightness_prob:
-            degradations.append(('brightness', lambda img: self.adjust_brightness(img)))
+        if self.enable_film_grain and rng.random() < self.grain_prob:
+            selected_degradations['grain'] = lambda img, s=rng.getstate(): self.film_grain(img)
+            applied_degradations.append('银盐颗粒')
         
-        if self.enable_color_shift and random.random() < self.color_shift_prob:
-            degradations.append(('color_shift', lambda img: self.color_shift(img)))
+        if self.enable_salt_pepper and rng.random() < self.noise_prob:
+            selected_degradations['noise'] = lambda img, s=rng.getstate(): self.salt_pepper_noise(img)
+            applied_degradations.append('椒盐噪声')
         
         # 如果没有选择任何退化，至少应用一种
-        if len(degradations) == 0:
+        if len(selected_degradations) == 0:
             # 随机选择一种退化
-            all_degradations = [
-                ('blur', lambda img: self.gaussian_blur(img)),
-                ('contrast', lambda img: self.reduce_contrast(img)),
-                ('grain', lambda img: self.film_grain(img))
-            ]
-            chosen = random.choice(all_degradations)
-            degradations.append(chosen)
+            available_degradations = []
+            
+            if self.enable_gaussian_blur:
+                available_degradations.append('blur')
+            if self.enable_contrast:
+                available_degradations.append('contrast')
+            if self.enable_film_grain:
+                available_degradations.append('grain')
+            if self.enable_sepia:
+                available_degradations.append('sepia')
+            if self.enable_brightness:
+                available_degradations.append('brightness')
+            
+            # 如果仍然没有可用的，使用默认的
+            if len(available_degradations) == 0:
+                available_degradations = ['blur', 'contrast', 'grain']
+            
+            chosen = rng.choice(available_degradations)
+            
+            # 添加到选中的退化
+            if chosen == 'blur':
+                selected_degradations['blur'] = lambda img: self.gaussian_blur(img)
+                applied_degradations.append('高斯模糊')
+            elif chosen == 'contrast':
+                selected_degradations['contrast'] = lambda img: self.reduce_contrast(img)
+                applied_degradations.append('对比度衰减')
+            elif chosen == 'grain':
+                selected_degradations['grain'] = lambda img: self.film_grain(img)
+                applied_degradations.append('银盐颗粒')
+            elif chosen == 'sepia':
+                selected_degradations['sepia'] = lambda img: self.sepia_tone(img)
+                applied_degradations.append('棕褐色调')
+            elif chosen == 'brightness':
+                selected_degradations['brightness'] = lambda img: self.adjust_brightness(img)
+                applied_degradations.append('亮度变化')
         
-        # 随机顺序应用（如果启用）
+        # 确定应用顺序
         if apply_random_order:
-            random.shuffle(degradations)
+            # 随机顺序：将键列表打乱
+            order_list = list(selected_degradations.keys())
+            rng.shuffle(order_list)
+        else:
+            # 固定顺序：使用推荐的顺序
+            # 只包含选中的退化
+            order_list = [k for k in self.RECOMMENDED_ORDER if k in selected_degradations]
         
         # 应用退化
-        for name, deg_func in degradations:
+        for name in order_list:
+            deg_func = selected_degradations[name]
             degraded = deg_func(degraded)
+        
+        # 准备返回值
+        if return_applied_info:
+            info = {
+                'applied_degradations': applied_degradations,
+                'order': order_list,
+                'order_type': 'random' if apply_random_order else 'fixed'
+            }
+            return degraded, info
         
         return degraded
     
-    def apply_vintage_preset(self, image, preset_type='random'):
+    def apply_vintage_preset(self, image, preset_type='random', seed=None):
         """
         应用预设的老照片风格组合
         
@@ -392,30 +550,33 @@ class VintageAugmentation:
             - 'sepia_grain': 棕褐色调 + 银盐颗粒（典型老照片）
             - 'faded': 低对比度 + 亮度变化（褪色老照片）
             - 'damaged': 高斯模糊 + 椒盐噪声（损坏老照片）
+        :param seed: 可选的随机种子
         :return: 应用预设后的图像
         """
+        rng = self._get_rng(seed)
+        
         if preset_type == 'random':
-            preset_type = random.choice(['sepia_grain', 'faded', 'damaged'])
+            preset_type = rng.choice(['sepia_grain', 'faded', 'damaged'])
         
         degraded = image.copy()
         
         if preset_type == 'sepia_grain':
             # 典型老照片：棕褐色调 + 银盐颗粒
-            degraded = self.sepia_tone(degraded, intensity=random.uniform(0.5, 0.8))
-            degraded = self.film_grain(degraded, intensity=random.uniform(20, 40))
-            degraded = self.reduce_contrast(degraded, factor=random.uniform(0.7, 0.9))
+            degraded = self.sepia_tone(degraded, intensity=rng.uniform(0.5, 0.8))
+            degraded = self.film_grain(degraded, intensity=rng.uniform(20, 40))
+            degraded = self.reduce_contrast(degraded, factor=rng.uniform(0.7, 0.9))
         
         elif preset_type == 'faded':
             # 褪色老照片：低对比度 + 亮度变化
-            degraded = self.reduce_contrast(degraded, factor=random.uniform(0.6, 0.8))
-            degraded = self.adjust_brightness(degraded, factor=random.uniform(0.8, 1.1))
-            degraded = self.film_grain(degraded, intensity=random.uniform(10, 25))
+            degraded = self.reduce_contrast(degraded, factor=rng.uniform(0.6, 0.8))
+            degraded = self.adjust_brightness(degraded, factor=rng.uniform(0.8, 1.1))
+            degraded = self.film_grain(degraded, intensity=rng.uniform(10, 25))
         
         elif preset_type == 'damaged':
             # 损坏老照片：模糊 + 噪声 + 低对比度
-            degraded = self.gaussian_blur(degraded, sigma=random.uniform(1.0, 2.5))
-            degraded = self.salt_pepper_noise(degraded, density=random.uniform(0.01, 0.05))
-            degraded = self.reduce_contrast(degraded, factor=random.uniform(0.6, 0.85))
+            degraded = self.gaussian_blur(degraded, sigma=rng.uniform(1.0, 2.5))
+            degraded = self.salt_pepper_noise(degraded, density=rng.uniform(0.01, 0.05))
+            degraded = self.reduce_contrast(degraded, factor=rng.uniform(0.6, 0.85))
         
         return degraded
     
@@ -442,7 +603,9 @@ class VintageAugmentation:
                 'grain': self.grain_prob,
                 'brightness': self.brightness_prob,
                 'color_shift': self.color_shift_prob
-            }
+            },
+            'recommended_order': self.RECOMMENDED_ORDER,
+            'seed': self._seed
         }
 
 
@@ -451,6 +614,10 @@ class VintageDegradationPipeline:
     完整的老照片退化处理管道
     用于训练时：彩色原图 → 随机退化 → 灰度图
     让模型学习从低质量灰度输入恢复高质量彩色输出
+    
+    【可复现性】
+    - 通过 seed 参数可以实现确定性的随机退化
+    - 适用于调试和可复现的训练
     
     训练策略说明：
     - 输入：彩色原图（用于计算损失）
@@ -466,26 +633,46 @@ class VintageDegradationPipeline:
     def __init__(self, 
                  augmentation_prob=0.7,
                  augmenter=None,
+                 seed=None,
                  **augmenter_kwargs):
         """
         初始化退化处理管道
         
         :param augmentation_prob: 应用退化的概率（0-1）
         :param augmenter: 可选的VintageAugmentation实例
+        :param seed: 随机种子，用于可复现的结果
         :param augmenter_kwargs: 传递给VintageAugmentation的参数
         """
         self.augmentation_prob = augmentation_prob
         
+        # 随机种子和随机数生成器
+        self._seed = seed
+        if seed is not None:
+            self._rng = random.Random(seed)
+        else:
+            self._rng = None
+        
         if augmenter is not None:
             self.augmenter = augmenter
         else:
+            # 如果有seed，传递给VintageAugmentation
+            if seed is not None and 'seed' not in augmenter_kwargs:
+                augmenter_kwargs['seed'] = seed
             self.augmenter = VintageAugmentation(**augmenter_kwargs)
     
-    def process_train_sample(self, color_image):
+    def _get_rng(self):
+        """获取随机数生成器"""
+        if self._rng is not None:
+            return self._rng
+        else:
+            return random
+    
+    def process_train_sample(self, color_image, seed=None):
         """
         处理训练样本
         
         :param color_image: 原始彩色图像（PIL Image）
+        :param seed: 可选的临时随机种子（覆盖全局设置）
         :return: 字典包含：
             - 'degraded_gray': 退化后的灰度图像（模型输入）
             - 'original_color': 原始彩色图像（监督信号）
@@ -498,10 +685,16 @@ class VintageDegradationPipeline:
         
         original_color = color_image.copy()
         
+        # 获取随机数生成器
+        if seed is not None:
+            rng = random.Random(seed)
+        else:
+            rng = self._get_rng()
+        
         # 决定是否应用退化
-        if random.random() < self.augmentation_prob:
+        if rng.random() < self.augmentation_prob:
             # 应用退化
-            degraded_color = self.augmenter.apply_degradations(color_image)
+            degraded_color = self.augmenter.apply_degradations(color_image, seed=seed)
             
             # 转换为灰度
             degraded_gray = self.augmenter.to_grayscale(degraded_color)
@@ -516,13 +709,14 @@ class VintageDegradationPipeline:
             'degraded_color': degraded_color
         }
     
-    def process_val_sample(self, color_image, apply_degradation=True):
+    def process_val_sample(self, color_image, apply_degradation=True, seed=None):
         """
         处理验证样本
         与训练样本相同，但可以选择是否应用退化
         
         :param color_image: 原始彩色图像
         :param apply_degradation: 是否应用退化
+        :param seed: 可选的随机种子（用于可复现验证）
         :return: 同 process_train_sample
         """
         if not apply_degradation:
@@ -534,8 +728,8 @@ class VintageDegradationPipeline:
                 'degraded_color': color_image
             }
         
-        # 应用退化（确定性，不随机）
-        return self.process_train_sample(color_image)
+        # 应用退化（可以使用seed来保证可复现）
+        return self.process_train_sample(color_image, seed=seed)
 
 
 def create_default_vintage_pipeline(strength='medium'):
