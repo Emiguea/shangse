@@ -241,59 +241,369 @@ class ColorTransfer:
     def transfer_adaptive(self, target_image, reference_image,
                           preserve_luminance=True,
                           intensity=1.0,
-                          method='auto'):
+                          method='auto',
+                          return_decision_info=False):
         """
         自适应色彩迁移
         根据图像特征自动选择最佳迁移方法
+        
+        【改进的自适应选择逻辑】
+        不再使用硬编码阈值，而是基于多维度特征评估：
+        
+        1. 颜色丰富度评估（参考图）
+           - RGB 标准差均值（颜色变化）
+           - LAB AB 通道标准差（饱和度）
+           - 颜色直方图熵（颜色多样性）
+        
+        2. 对比度评估
+           - L 通道标准差（亮度对比度）
+           - 直方图动态范围
+        
+        3. 两张图的差异评估
+           - 颜色均值差异
+           - 颜色标准差差异
+           - 直方图相关性
+        
+        决策原则：
+        - Reinhard 更适合：
+          * 两张图颜色分布差异较大
+          * 参考图颜色较单调（单色调、低饱和度）
+          * 需要保持目标图的整体结构
+        
+        - 直方图匹配更适合：
+          * 两张图颜色分布相似但风格不同
+          * 参考图颜色丰富（高饱和度、多色彩）
+          * 需要精确的色彩匹配
         
         :param method: 迁移方法
             - 'auto': 自动选择
             - 'reinhard': Reinhard 算法
             - 'histogram': 直方图匹配
-            - 'blend': 混合两种方法
+            - 'blend': 混合两种方法（根据评估分数动态混合）
+        :param return_decision_info: 是否返回决策信息（用于调试）
         """
-        if method == 'auto':
-            # 简单的自动选择：根据颜色丰富度
-            if isinstance(reference_image, Image.Image):
-                ref = np.array(reference_image.convert('RGB'))
+        if method in ['reinhard', 'histogram']:
+            # 用户指定了方法，直接使用
+            if method == 'reinhard':
+                result = self.transfer_reinhard(
+                    target_image, reference_image, 
+                    preserve_luminance, intensity
+                )
             else:
-                ref = reference_image
+                result = self.transfer_histogram(
+                    target_image, reference_image,
+                    preserve_luminance, intensity
+                )
             
-            # 计算颜色标准差
-            ref_std = np.std(ref, axis=(0, 1))
-            color_richness = np.mean(ref_std)
-            
-            if color_richness > 50:
-                # 颜色丰富的图像，使用直方图匹配
-                method = 'histogram'
-            else:
-                # 颜色较少的图像，使用 Reinhard
-                method = 'reinhard'
+            if return_decision_info:
+                return result, {'method': method, 'reason': 'user_specified'}
+            return result
         
-        if method == 'reinhard':
-            return self.transfer_reinhard(
+        # 转换为 numpy array
+        if isinstance(target_image, Image.Image):
+            target = np.array(target_image.convert('RGB'))
+        else:
+            target = target_image.copy()
+        
+        if isinstance(reference_image, Image.Image):
+            reference = np.array(reference_image.convert('RGB'))
+        else:
+            reference = reference_image.copy()
+        
+        # 计算多维度特征
+        features = self._extract_color_features(target, reference)
+        
+        # 评估两种方法的适用性分数
+        scores = self._evaluate_method_scores(features)
+        
+        # 决策逻辑
+        if method == 'auto':
+            # 选择分数更高的方法
+            if scores['histogram_score'] > scores['reinhard_score']:
+                chosen_method = 'histogram'
+                reason = 'histogram_score_higher'
+            elif scores['reinhard_score'] > scores['histogram_score']:
+                chosen_method = 'reinhard'
+                reason = 'reinhard_score_higher'
+            else:
+                # 分数相近，选择 Reinhard（更稳定）
+                chosen_method = 'reinhard'
+                reason = 'scores_equal_reinhard_default'
+        
+        elif method == 'blend':
+            # 动态混合：根据分数决定混合比例
+            # 计算混合权重（softmax 归一化）
+            score_sum = scores['histogram_score'] + scores['reinhard_score']
+            if score_sum > 0:
+                # 使用 softmax-like 归一化
+                hist_weight = scores['histogram_score'] / score_sum
+                reinh_weight = scores['reinhard_score'] / score_sum
+            else:
+                hist_weight = 0.5
+                reinh_weight = 0.5
+            
+            # 执行两种方法
+            result_reinh = self.transfer_reinhard(
                 target_image, reference_image, 
                 preserve_luminance, intensity
             )
-        elif method == 'histogram':
-            return self.transfer_histogram(
+            result_hist = self.transfer_histogram(
                 target_image, reference_image,
                 preserve_luminance, intensity
             )
-        elif method == 'blend':
-            # 混合两种方法
-            result1 = self.transfer_reinhard(
-                target_image, reference_image,
-                preserve_luminance, intensity
-            )
-            result2 = self.transfer_histogram(
-                target_image, reference_image,
-                preserve_luminance, intensity
-            )
-            # 简单平均
-            return (result1.astype(np.float32) * 0.5 + result2.astype(np.float32) * 0.5).astype(np.uint8)
+            
+            # 混合
+            result = (
+                result_reinh.astype(np.float32) * reinh_weight +
+                result_hist.astype(np.float32) * hist_weight
+            ).astype(np.uint8)
+            
+            if return_decision_info:
+                decision_info = {
+                    'method': 'blend',
+                    'reinhard_weight': reinh_weight,
+                    'histogram_weight': hist_weight,
+                    'scores': scores,
+                    'features': features
+                }
+                return result, decision_info
+            return result
+        
         else:
             raise ValueError(f"Unknown method: {method}")
+        
+        # 执行选择的方法
+        if chosen_method == 'reinhard':
+            result = self.transfer_reinhard(
+                target_image, reference_image, 
+                preserve_luminance, intensity
+            )
+        else:
+            result = self.transfer_histogram(
+                target_image, reference_image,
+                preserve_luminance, intensity
+            )
+        
+        if return_decision_info:
+            decision_info = {
+                'method': chosen_method,
+                'reason': reason,
+                'scores': scores,
+                'features': features
+            }
+            return result, decision_info
+        
+        return result
+    
+    def _extract_color_features(self, target, reference):
+        """
+        提取颜色特征，用于评估迁移方法适用性
+        
+        提取的特征包括：
+        1. 单图特征（目标图和参考图）
+        2. 跨图差异特征
+        """
+        features = {}
+        
+        # 转换到 LAB 空间
+        target_lab = self._to_lab(target).astype(np.float32)
+        reference_lab = self._to_lab(reference).astype(np.float32)
+        
+        # === 1. 参考图特征 ===
+        # RGB 颜色标准差（颜色丰富度）
+        ref_rgb_std = np.std(reference, axis=(0, 1))
+        features['ref_rgb_std_mean'] = np.mean(ref_rgb_std)
+        features['ref_rgb_std_max'] = np.max(ref_rgb_std)
+        
+        # LAB 特征
+        ref_l_mean, ref_l_std = np.mean(reference_lab[:, :, 0]), np.std(reference_lab[:, :, 0])
+        ref_a_mean, ref_a_std = np.mean(reference_lab[:, :, 1]), np.std(reference_lab[:, :, 1])
+        ref_b_mean, ref_b_std = np.mean(reference_lab[:, :, 2]), np.std(reference_lab[:, :, 2])
+        
+        features['ref_l_mean'] = ref_l_mean
+        features['ref_l_std'] = ref_l_std  # 亮度对比度
+        features['ref_a_std'] = ref_a_std  # 红-绿变化
+        features['ref_b_std'] = ref_b_std  # 黄-蓝变化
+        
+        # 颜色饱和度（AB 通道的标准差均值）
+        features['ref_saturation_std'] = (ref_a_std + ref_b_std) / 2
+        
+        # 颜色直方图熵
+        features['ref_hist_entropy'] = self._compute_histogram_entropy(reference)
+        
+        # 动态范围
+        features['ref_dynamic_range'] = np.max(reference) - np.min(reference)
+        
+        # === 2. 目标图特征 ===
+        target_l_std = np.std(target_lab[:, :, 0])
+        target_a_std = np.std(target_lab[:, :, 1])
+        target_b_std = np.std(target_lab[:, :, 2])
+        
+        features['target_l_std'] = target_l_std
+        features['target_a_std'] = target_a_std
+        features['target_b_std'] = target_b_std
+        features['target_hist_entropy'] = self._compute_histogram_entropy(target)
+        
+        # === 3. 两张图的差异特征 ===
+        # 颜色均值差异
+        target_mean = np.mean(target, axis=(0, 1))
+        ref_mean = np.mean(reference, axis=(0, 1))
+        features['mean_diff'] = np.mean(np.abs(target_mean - ref_mean))
+        
+        # 颜色标准差差异
+        target_std = np.std(target, axis=(0, 1))
+        features['std_diff'] = np.mean(np.abs(target_std - ref_rgb_std))
+        
+        # 饱和度差异
+        target_saturation = (target_a_std + target_b_std) / 2
+        ref_saturation = features['ref_saturation_std']
+        features['saturation_diff'] = np.abs(target_saturation - ref_saturation)
+        
+        # 直方图相关性
+        features['histogram_correlation'] = self._compute_histogram_correlation(target, reference)
+        
+        return features
+    
+    def _compute_histogram_entropy(self, image):
+        """
+        计算颜色直方图熵
+        熵越高表示颜色多样性越大
+        """
+        entropy = 0.0
+        
+        for channel in range(3):
+            hist, _ = np.histogram(image[:, :, channel].flatten(), bins=64, range=[0, 256])
+            hist = hist / (hist.sum() + 1e-10)  # 归一化
+            
+            # 计算熵：-sum(p * log(p))
+            hist_nonzero = hist[hist > 0]
+            channel_entropy = -np.sum(hist_nonzero * np.log2(hist_nonzero))
+            entropy += channel_entropy
+        
+        return entropy / 3.0  # 平均熵
+    
+    def _compute_histogram_correlation(self, image1, image2):
+        """
+        计算两张图的直方图相关性
+        返回值范围 [-1, 1]，1 表示完全相同
+        """
+        correlation = 0.0
+        
+        for channel in range(3):
+            hist1, _ = np.histogram(image1[:, :, channel].flatten(), bins=64, range=[0, 256])
+            hist2, _ = np.histogram(image2[:, :, channel].flatten(), bins=64, range=[0, 256])
+            
+            # 归一化
+            hist1 = hist1.astype(np.float64)
+            hist2 = hist2.astype(np.float64)
+            
+            # 计算相关性系数
+            hist1_mean = np.mean(hist1)
+            hist2_mean = np.mean(hist2)
+            
+            numerator = np.sum((hist1 - hist1_mean) * (hist2 - hist2_mean))
+            denominator = np.sqrt(np.sum((hist1 - hist1_mean) ** 2) * np.sum((hist2 - hist2_mean) ** 2))
+            
+            if denominator > 0:
+                corr = numerator / denominator
+            else:
+                corr = 0.0
+            
+            correlation += corr
+        
+        return correlation / 3.0  # 平均相关性
+    
+    def _evaluate_method_scores(self, features):
+        """
+        评估 Reinhard 和直方图匹配的适用性分数
+        
+        分数计算原则：
+        1. 参考图颜色丰富度高 → 直方图匹配分数高
+        2. 两张图差异大 → Reinhard 分数高
+        3. 直方图相关性高 → 直方图匹配分数高
+        """
+        # 初始化分数
+        reinhard_score = 0.0
+        histogram_score = 0.0
+        
+        # === 1. 基于参考图颜色丰富度 ===
+        # RGB 标准差均值（> 40 表示颜色丰富）
+        ref_std_mean = features['ref_rgb_std_mean']
+        if ref_std_mean > 60:
+            histogram_score += 30
+        elif ref_std_mean > 40:
+            histogram_score += 20
+        else:
+            reinhard_score += 15
+        
+        # 饱和度（AB 通道标准差）
+        saturation_std = features['ref_saturation_std']
+        if saturation_std > 15:
+            histogram_score += 20
+        elif saturation_std > 10:
+            histogram_score += 10
+        else:
+            reinhard_score += 10
+        
+        # 直方图熵（> 4 表示颜色多样性高）
+        hist_entropy = features['ref_hist_entropy']
+        if hist_entropy > 5:
+            histogram_score += 25
+        elif hist_entropy > 4:
+            histogram_score += 15
+        else:
+            reinhard_score += 15
+        
+        # 动态范围
+        dynamic_range = features['ref_dynamic_range']
+        if dynamic_range > 200:
+            histogram_score += 10
+        elif dynamic_range > 150:
+            histogram_score += 5
+        
+        # === 2. 基于两张图的差异 ===
+        # 颜色均值差异
+        mean_diff = features['mean_diff']
+        if mean_diff > 40:
+            # 差异大，Reinhard 更稳定
+            reinhard_score += 25
+        elif mean_diff > 20:
+            reinhard_score += 10
+        
+        # 标准差差异
+        std_diff = features['std_diff']
+        if std_diff > 30:
+            reinhard_score += 20
+        elif std_diff > 15:
+            reinhard_score += 10
+        
+        # 直方图相关性
+        hist_corr = features['histogram_correlation']
+        if hist_corr > 0.8:
+            # 高度相关，直方图匹配效果好
+            histogram_score += 30
+        elif hist_corr > 0.6:
+            histogram_score += 15
+        elif hist_corr < 0.3:
+            # 相关性低，Reinhard 更安全
+            reinhard_score += 15
+        
+        # === 3. 基于目标图特征 ===
+        # 目标图颜色丰富度
+        target_entropy = features['target_hist_entropy']
+        if target_entropy > 4.5:
+            # 目标图颜色丰富，可以尝试更精确的匹配
+            histogram_score += 10
+        
+        # === 4. 基础分数 ===
+        # 给两种方法一些基础分数，避免得分为 0
+        reinhard_score += 10
+        histogram_score += 10
+        
+        return {
+            'reinhard_score': reinhard_score,
+            'histogram_score': histogram_score
+        }
     
     def transfer_regional(self, target_image, reference_image,
                           target_mask=None, reference_mask=None,
