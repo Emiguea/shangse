@@ -99,6 +99,13 @@ def parse_args():
     parser.add_argument('--lambda_skin', type=float, default=5.0,
                         help='Weight for skin color consistency loss (prevent purple/blue skin)')
     
+    # 老照片退化模拟参数
+    parser.add_argument('--use_vintage_degradation', action='store_true', default=False,
+                        help='Enable vintage photo degradation simulation (for low-quality input recovery)')
+    parser.add_argument('--vintage_strength', type=str, default='medium',
+                        choices=['light', 'medium', 'strong'],
+                        help='Strength of vintage degradation (light/medium/strong)')
+    
     # 其他参数
     parser.add_argument('--use_attention_loss', action='store_true', default=True,
                         help='Use attention consistency loss')
@@ -370,7 +377,8 @@ def save_checkpoint(generator, discriminator, optimizer_g, optimizer_d, epoch, l
                     bilinear=True, use_attention=True, use_semantic_branch=True,
                     num_semantic_classes=4, use_semantic_attention=True,
                     use_spectral_norm=True, use_enhanced_loss=True,
-                    lambda_style=10.0, lambda_skin=5.0):
+                    lambda_style=10.0, lambda_skin=5.0,
+                    use_vintage_degradation=False, vintage_strength='medium'):
     """
     保存模型检查点
     同时保存模型的架构参数和训练参数
@@ -393,6 +401,8 @@ def save_checkpoint(generator, discriminator, optimizer_g, optimizer_d, epoch, l
     training_params = {
         'lambda_style': lambda_style,
         'lambda_skin': lambda_skin,
+        'use_vintage_degradation': use_vintage_degradation,
+        'vintage_strength': vintage_strength,
     }
     
     checkpoint = {
@@ -410,6 +420,8 @@ def save_checkpoint(generator, discriminator, optimizer_g, optimizer_d, epoch, l
     torch.save(checkpoint, filepath)
     print(f'Checkpoint saved to {filepath}')
     print(f'  - Model architecture: {model_arch_params}')
+    if use_vintage_degradation:
+        print(f'  - Trained with vintage degradation (strength: {vintage_strength})')
 
 
 def load_checkpoint(filepath, generator, discriminator, optimizer_g, optimizer_d, device):
@@ -448,13 +460,23 @@ def main(args):
     
     # 创建数据加载器
     print('Creating data loaders...')
+    
+    # 打印老照片退化配置
+    if args.use_vintage_degradation:
+        print(f'  - Vintage degradation enabled (strength: {args.vintage_strength})')
+        print(f'    - Gaussian blur, salt & pepper noise, contrast reduction')
+        print(f'    - Sepia tone, film grain, brightness variation')
+        print(f'    - Color shift (simulating aging)')
+    
     train_loader = get_data_loader(
         root_dir=args.train_dir,
         batch_size=args.batch_size,
         image_size=args.image_size,
         shuffle=True,
         num_workers=args.num_workers,
-        is_train=True
+        is_train=True,
+        use_vintage_degradation=args.use_vintage_degradation,
+        vintage_strength=args.vintage_strength
     )
     
     val_loader = get_data_loader(
@@ -463,7 +485,8 @@ def main(args):
         image_size=args.image_size,
         shuffle=False,
         num_workers=args.num_workers,
-        is_train=False
+        is_train=False,
+        use_vintage_degradation=False  # 验证集不应用退化，保持原始质量
     )
     
     print(f'Training samples: {len(train_loader.dataset)}')
@@ -601,7 +624,9 @@ def main(args):
                     use_spectral_norm=args.use_spectral_norm,
                     use_enhanced_loss=True,
                     lambda_style=args.lambda_style,
-                    lambda_skin=args.lambda_skin
+                    lambda_skin=args.lambda_skin,
+                    use_vintage_degradation=args.use_vintage_degradation,
+                    vintage_strength=args.vintage_strength
                 )
         
         # 定期保存检查点
@@ -618,7 +643,9 @@ def main(args):
                 use_spectral_norm=args.use_spectral_norm,
                 use_enhanced_loss=True,
                 lambda_style=args.lambda_style,
-                lambda_skin=args.lambda_skin
+                lambda_skin=args.lambda_skin,
+                use_vintage_degradation=args.use_vintage_degradation,
+                vintage_strength=args.vintage_strength
             )
     
     # 保存最终模型
@@ -634,7 +661,9 @@ def main(args):
         use_spectral_norm=args.use_spectral_norm,
         use_enhanced_loss=True,
         lambda_style=args.lambda_style,
-        lambda_skin=args.lambda_skin
+        lambda_skin=args.lambda_skin,
+        use_vintage_degradation=args.use_vintage_degradation,
+        vintage_strength=args.vintage_strength
     )
     
     # 关闭TensorBoard写入器
