@@ -8,6 +8,144 @@ from config.config import Config
 from models.attention import SEMANTIC_CLASSES
 
 
+class VGGFeatureExtractor(nn.Module):
+    """
+    共享的VGG特征提取器
+    用于避免PerceptualLoss和StyleLoss各自独立加载VGG模型，节省内存
+    提供统一的特征提取接口，支持一次性提取所有需要的层的特征
+    
+    优势：
+    1. 内存节省：只加载一份VGG模型，而不是两份
+    2. 计算高效：特征只提取一次，感知损失和风格损失共享
+    3. 配置统一：层索引、预处理参数集中管理
+    """
+    
+    # VGG19 features层索引（统一配置）
+    # relu1_1在层索引1（Conv2d在索引0，ReLU在索引1）
+    FEATURE_LAYER_INDICES = {
+        1: 'relu1_1',
+        6: 'relu2_1',
+        11: 'relu3_1',
+        20: 'relu4_1',
+        29: 'relu5_1'
+    }
+    
+    # 层名称到索引的反向映射
+    LAYER_NAME_TO_IDX = {v: k for k, v in FEATURE_LAYER_INDICES.items()}
+    
+    def __init__(self, device=None):
+        """
+        初始化共享VGG特征提取器
+        :param device: 计算设备
+        """
+        super(VGGFeatureExtractor, self).__init__()
+        
+        if device is None:
+            device = Config.DEVICE
+        self.device = device
+        
+        # 只加载一次预训练的VGG19模型
+        print('Loading shared VGG19 model (for feature extraction)...')
+        vgg = models.vgg19(weights=VGG19_Weights.IMAGENET1K_V1).features
+        
+        # 保存VGG模型
+        self.vgg = vgg
+        
+        # 冻结VGG模型的参数
+        for param in self.vgg.parameters():
+            param.requires_grad = False
+        
+        # 将模型设置为评估模式
+        self.vgg.eval()
+        
+        # VGG的预处理参数（统一管理）
+        self.register_buffer('mean', torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))
+        self.register_buffer('std', torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1))
+        
+        # 缓存已提取的特征（可选，用于避免重复计算）
+        self._feature_cache = {}
+        
+    def preprocess(self, x):
+        """
+        预处理图像，使其符合VGG的输入要求
+        :param x: 输入图像，范围[-1, 1]
+        :return: 预处理后的图像
+        """
+        # 归一化到[0, 1]
+        x = (x + 1.0) / 2.0
+        
+        # 标准化
+        x = (x - self.mean) / self.std
+        
+        return x
+    
+    def extract_features(self, x, layer_names=None, clear_cache=True):
+        """
+        逐层前向传播，提取指定层的特征
+        :param x: 输入图像（已预处理或未预处理，如果是[-1,1]范围会自动预处理）
+        :param layer_names: 要提取的层名称列表，如果为None则提取所有层
+        :param clear_cache: 是否清除缓存
+        :return: 包含各层特征的字典
+        """
+        # 检查是否需要预处理（如果x在[-1, 1]范围）
+        if x.min() < -0.5 or x.max() > 1.5:
+            x = self.preprocess(x)
+        
+        # 确定需要提取的层索引
+        if layer_names is None:
+            # 提取所有层
+            target_indices = set(self.FEATURE_LAYER_INDICES.keys())
+        else:
+            # 提取指定层
+            target_indices = set()
+            for name in layer_names:
+                if name in self.LAYER_NAME_TO_IDX:
+                    target_indices.add(self.LAYER_NAME_TO_IDX[name])
+        
+        features = {}
+        
+        # 逐层前向传播
+        for layer_idx, layer in enumerate(self.vgg):
+            x = layer(x)
+            
+            # 检查是否是需要提取特征的层
+            if layer_idx in target_indices:
+                layer_name = self.FEATURE_LAYER_INDICES[layer_idx]
+                features[layer_name] = x
+                
+                # 如果已经提取了所有需要的层，可以提前退出吗？
+                # 不行，因为VGG是顺序的，必须逐层传递
+        
+        return features
+    
+    def gram_matrix(self, x):
+        """
+        计算Gram矩阵（统一提供，用于风格损失）
+        :param x: 特征图 [B, C, H, W]
+        :return: Gram矩阵 [B, C, C]
+        """
+        batch_size, channels, height, width = x.size()
+        
+        # 将特征图展平为 [B, C, H*W]
+        features = x.view(batch_size, channels, height * width)
+        
+        # 计算Gram矩阵 G = F * F^T
+        gram = torch.bmm(features, features.transpose(1, 2))
+        
+        # 归一化（除以元素数量）
+        gram = gram / (channels * height * width)
+        
+        return gram
+    
+    def to(self, device):
+        """
+        移动到指定设备
+        """
+        super(VGGFeatureExtractor, self).to(device)
+        self.device = device
+        return self
+
+
 class GANLoss(nn.Module):
     """
     GAN损失函数
@@ -65,11 +203,23 @@ class PerceptualLoss(nn.Module):
     感知损失函数
     使用预训练的VGG19网络提取特征，计算生成图像和真实图像在特征空间的差异
     这种损失能够捕获图像的语义和感知质量
+    
+    优化版本：支持使用共享的VGGFeatureExtractor，避免重复加载VGG模型
     """
     
-    def __init__(self, device=None):
+    # 各层的权重（感知损失通常对深层特征更敏感）
+    DEFAULT_LAYER_WEIGHTS = {
+        'relu1_1': 1.0 / 32,
+        'relu2_1': 1.0 / 16,
+        'relu3_1': 1.0 / 8,
+        'relu4_1': 1.0 / 4,
+        'relu5_1': 1.0
+    }
+    
+    def __init__(self, feature_extractor=None, device=None):
         """
         初始化感知损失函数
+        :param feature_extractor: 可选的共享VGG特征提取器。如果为None，则创建新的（保持向后兼容）
         :param device: 计算设备（CPU或GPU）
         """
         super(PerceptualLoss, self).__init__()
@@ -78,97 +228,38 @@ class PerceptualLoss(nn.Module):
             device = Config.DEVICE
         self.device = device
         
-        # 加载预训练的VGG19模型
-        vgg = models.vgg19(weights=VGG19_Weights.IMAGENET1K_V1).features
-        
-        # 我们需要使用的层（通常使用relu1_1, relu2_1, relu3_1, relu4_1, relu5_1）
-        # VGG19 features结构：
-        # 0: Conv2d(3, 64)
-        # 1: ReLU (relu1_1)
-        # 2: Conv2d(64, 64)
-        # 3: ReLU
-        # 4: MaxPool2d
-        # 5: Conv2d(64, 128)
-        # 6: ReLU (relu2_1)
-        # ...
-        self.feature_layer_indices = {
-            1: 'relu1_1',
-            6: 'relu2_1',
-            11: 'relu3_1',
-            20: 'relu4_1',
-            29: 'relu5_1'
-        }
-        
-        # 保存VGG模型
-        self.vgg = vgg
-        
-        # 冻结VGG模型的参数
-        for param in self.vgg.parameters():
-            param.requires_grad = False
-        
-        # 将模型设置为评估模式
-        self.vgg.eval()
-        
-        # VGG的预处理参数
-        self.register_buffer('mean', torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))
-        self.register_buffer('std', torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1))
-        
         # 各层的权重
-        self.layer_weights = {
-            'relu1_1': 1.0 / 32,
-            'relu2_1': 1.0 / 16,
-            'relu3_1': 1.0 / 8,
-            'relu4_1': 1.0 / 4,
-            'relu5_1': 1.0
-        }
+        self.layer_weights = self.DEFAULT_LAYER_WEIGHTS.copy()
+        
+        # 使用共享的特征提取器，或创建新的
+        if feature_extractor is not None:
+            # 使用共享的特征提取器
+            self.feature_extractor = feature_extractor
+            self._owns_extractor = False
+            print('PerceptualLoss: Using shared VGGFeatureExtractor')
+        else:
+            # 创建独立的特征提取器（保持向后兼容）
+            print('PerceptualLoss: Creating standalone VGGFeatureExtractor (for backward compatibility)')
+            self.feature_extractor = VGGFeatureExtractor(device=device)
+            self._owns_extractor = True
+        
+        # 层索引配置（从共享提取器获取，确保一致）
+        self.feature_layer_indices = self.feature_extractor.FEATURE_LAYER_INDICES.copy()
     
-    def preprocess(self, x):
-        """
-        预处理图像，使其符合VGG的输入要求
-        :param x: 输入图像，范围[-1, 1]，LAB颜色空间的RGB转换结果
-        :return: 预处理后的图像
-        """
-        # 归一化到[0, 1]
-        x = (x + 1.0) / 2.0
-        
-        # 标准化
-        x = (x - self.mean) / self.std
-        
-        return x
-    
-    def extract_features(self, x):
-        """
-        逐层前向传播，在指定层提取特征
-        :param x: 输入图像（已预处理）
-        :return: 包含各层特征的字典
-        """
-        features = {}
-        
-        # 逐层前向传播
-        for layer_idx, layer in enumerate(self.vgg):
-            x = layer(x)
-            
-            # 检查是否是需要提取特征的层
-            if layer_idx in self.feature_layer_indices:
-                layer_name = self.feature_layer_indices[layer_idx]
-                features[layer_name] = x
-        
-        return features
-    
-    def forward(self, fake_image, real_image):
+    def forward(self, fake_image, real_image, fake_features=None, real_features=None):
         """
         计算感知损失
-        :param fake_image: 生成的图像
-        :param real_image: 真实的图像
-        :return: 感知损失值
+        :param fake_image: 生成的图像（如果已提供特征则可选）
+        :param real_image: 真实的图像（如果已提供特征则可选）
+        :param fake_features: 可选的已提取的生成图像特征（用于避免重复计算）
+        :param real_features: 可选的已提取的真实图像特征（用于避免重复计算）
+        :return: 感知损失值，生成图像特征，真实图像特征
         """
-        # 预处理图像
-        fake_image = self.preprocess(fake_image)
-        real_image = self.preprocess(real_image)
-        
-        # 提取各层特征
-        fake_features = self.extract_features(fake_image)
-        real_features = self.extract_features(real_image)
+        # 如果没有提供特征，则提取特征
+        if fake_features is None:
+            fake_features = self.feature_extractor.extract_features(fake_image)
+        if real_features is None:
+            real_features = self.feature_extractor.extract_features(real_image)
         
         # 计算各层的损失
         total_loss = 0.0
@@ -182,6 +273,17 @@ class PerceptualLoss(nn.Module):
             total_loss += loss * self.layer_weights[layer_name]
         
         return total_loss, fake_features, real_features
+    
+    def to(self, device):
+        """
+        移动到指定设备
+        """
+        super(PerceptualLoss, self).to(device)
+        self.device = device
+        # 如果拥有特征提取器，移动它
+        if self._owns_extractor:
+            self.feature_extractor = self.feature_extractor.to(device)
+        return self
 
 
 class L1Loss(nn.Module):
@@ -210,17 +312,21 @@ class ColorizationLoss(nn.Module):
     """
     图像上色的综合损失函数
     组合了L1损失、感知损失和对抗损失
+    
+    优化版本：支持使用共享的VGGFeatureExtractor
     """
     
     def __init__(self, lambda_l1=Config.LAMBDA_L1, 
                  lambda_perceptual=Config.LAMBDA_PERCEPTUAL,
                  lambda_adversarial=Config.LAMBDA_ADVERSARIAL,
+                 feature_extractor=None,
                  device=None):
         """
         初始化综合损失函数
         :param lambda_l1: L1损失的权重
         :param lambda_perceptual: 感知损失的权重
         :param lambda_adversarial: 对抗损失的权重
+        :param feature_extractor: 可选的共享VGG特征提取器
         :param device: 计算设备
         """
         super(ColorizationLoss, self).__init__()
@@ -231,7 +337,8 @@ class ColorizationLoss(nn.Module):
         
         # 初始化各损失函数
         self.l1_loss = L1Loss()
-        self.perceptual_loss = PerceptualLoss(device=device)
+        # 支持使用共享特征提取器（如果提供）
+        self.perceptual_loss = PerceptualLoss(feature_extractor=feature_extractor, device=device)
         self.gan_loss = GANLoss(gan_mode='lsgan')
     
     def compute_generator_loss(self, fake_ab, real_ab, l_channel, 
@@ -774,11 +881,23 @@ class StyleLoss(nn.Module):
     风格损失通过计算特征图的Gram矩阵来捕获图像的风格信息：
     - Gram矩阵的元素表示特征图之间的相关性
     - 较小的风格损失表示生成图像与真实图像风格相似
+    
+    优化版本：支持使用共享的VGGFeatureExtractor，避免重复加载VGG模型
     """
     
-    def __init__(self, device=None):
+    # 各层的权重（风格损失通常对浅层特征更敏感，因为浅层包含更多纹理和风格信息）
+    DEFAULT_LAYER_WEIGHTS = {
+        'relu1_1': 1.0 / 4,
+        'relu2_1': 1.0 / 4,
+        'relu3_1': 1.0 / 4,
+        'relu4_1': 1.0 / 4,
+        'relu5_1': 1.0 / 8
+    }
+    
+    def __init__(self, feature_extractor=None, device=None):
         """
         初始化风格损失函数
+        :param feature_extractor: 可选的共享VGG特征提取器。如果为None，则创建新的（保持向后兼容）
         :param device: 计算设备
         """
         super(StyleLoss, self).__init__()
@@ -787,55 +906,23 @@ class StyleLoss(nn.Module):
             device = Config.DEVICE
         self.device = device
         
-        # 加载预训练的VGG19模型
-        vgg = models.vgg19(weights=VGG19_Weights.IMAGENET1K_V1).features
+        # 各层的权重
+        self.layer_weights = self.DEFAULT_LAYER_WEIGHTS.copy()
         
-        # 用于风格损失的层（通常使用较浅层）
-        # relu1_1, relu2_1, relu3_1, relu4_1, relu5_1
-        self.feature_layer_indices = {
-            1: 'relu1_1',
-            6: 'relu2_1',
-            11: 'relu3_1',
-            20: 'relu4_1',
-            29: 'relu5_1'
-        }
+        # 使用共享的特征提取器，或创建新的
+        if feature_extractor is not None:
+            # 使用共享的特征提取器
+            self.feature_extractor = feature_extractor
+            self._owns_extractor = False
+            print('StyleLoss: Using shared VGGFeatureExtractor')
+        else:
+            # 创建独立的特征提取器（保持向后兼容）
+            print('StyleLoss: Creating standalone VGGFeatureExtractor (for backward compatibility)')
+            self.feature_extractor = VGGFeatureExtractor(device=device)
+            self._owns_extractor = True
         
-        # 保存VGG模型
-        self.vgg = vgg
-        
-        # 冻结VGG模型的参数
-        for param in self.vgg.parameters():
-            param.requires_grad = False
-        
-        # 将模型设置为评估模式
-        self.vgg.eval()
-        
-        # VGG的预处理参数
-        self.register_buffer('mean', torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))
-        self.register_buffer('std', torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1))
-        
-        # 各层的权重（浅层权重较高，因为浅层包含更多纹理和风格信息）
-        self.layer_weights = {
-            'relu1_1': 1.0 / 4,
-            'relu2_1': 1.0 / 4,
-            'relu3_1': 1.0 / 4,
-            'relu4_1': 1.0 / 4,
-            'relu5_1': 1.0 / 8
-        }
-    
-    def preprocess(self, x):
-        """
-        预处理图像，使其符合VGG的输入要求
-        :param x: 输入图像，范围[-1, 1]
-        :return: 预处理后的图像
-        """
-        # 归一化到[0, 1]
-        x = (x + 1.0) / 2.0
-        
-        # 标准化
-        x = (x - self.mean) / self.std
-        
-        return x
+        # 层索引配置（从共享提取器获取，确保一致）
+        self.feature_layer_indices = self.feature_extractor.FEATURE_LAYER_INDICES.copy()
     
     def gram_matrix(self, x):
         """
@@ -843,52 +930,22 @@ class StyleLoss(nn.Module):
         :param x: 特征图 [B, C, H, W]
         :return: Gram矩阵 [B, C, C]
         """
-        batch_size, channels, height, width = x.size()
-        
-        # 将特征图展平为 [B, C, H*W]
-        features = x.view(batch_size, channels, height * width)
-        
-        # 计算Gram矩阵 G = F * F^T
-        gram = torch.bmm(features, features.transpose(1, 2))
-        
-        # 归一化（除以元素数量）
-        gram = gram / (channels * height * width)
-        
-        return gram
+        return self.feature_extractor.gram_matrix(x)
     
-    def extract_features(self, x):
-        """
-        逐层前向传播，在指定层提取特征
-        :param x: 输入图像（已预处理）
-        :return: 包含各层特征的字典
-        """
-        features = {}
-        
-        # 逐层前向传播
-        for layer_idx, layer in enumerate(self.vgg):
-            x = layer(x)
-            
-            # 检查是否是需要提取特征的层
-            if layer_idx in self.feature_layer_indices:
-                layer_name = self.feature_layer_indices[layer_idx]
-                features[layer_name] = x
-        
-        return features
-    
-    def forward(self, fake_image, real_image):
+    def forward(self, fake_image, real_image, fake_features=None, real_features=None):
         """
         计算风格损失
-        :param fake_image: 生成的图像
-        :param real_image: 真实的图像
+        :param fake_image: 生成的图像（如果已提供特征则可选）
+        :param real_image: 真实的图像（如果已提供特征则可选）
+        :param fake_features: 可选的已提取的生成图像特征（用于避免重复计算）
+        :param real_features: 可选的已提取的真实图像特征（用于避免重复计算）
         :return: 风格损失值和各层损失组件
         """
-        # 预处理图像
-        fake_image = self.preprocess(fake_image)
-        real_image = self.preprocess(real_image)
-        
-        # 提取各层特征
-        fake_features = self.extract_features(fake_image)
-        real_features = self.extract_features(real_image)
+        # 如果没有提供特征，则提取特征
+        if fake_features is None:
+            fake_features = self.feature_extractor.extract_features(fake_image)
+        if real_features is None:
+            real_features = self.feature_extractor.extract_features(real_image)
         
         # 计算各层的风格损失
         total_loss = 0.0
@@ -919,6 +976,17 @@ class StyleLoss(nn.Module):
         loss_components['total'] = total_loss.item()
         
         return total_loss, loss_components
+    
+    def to(self, device):
+        """
+        移动到指定设备
+        """
+        super(StyleLoss, self).to(device)
+        self.device = device
+        # 如果拥有特征提取器，移动它
+        if self._owns_extractor:
+            self.feature_extractor = self.feature_extractor.to(device)
+        return self
 
 
 class SkinColorConsistencyLoss(nn.Module):
@@ -1143,6 +1211,10 @@ class EnhancedColorizationLoss(nn.Module):
     - 风格损失（Gram矩阵，保持老照片年代质感）
     - 肤色一致性损失（防止人脸青紫偏色）
     - 对抗损失
+    
+    优化版本：
+    1. 使用共享的VGGFeatureExtractor，只加载一份VGG模型
+    2. 特征只提取一次，感知损失和风格损失共享，避免重复计算
     """
     
     def __init__(self, lambda_l1=Config.LAMBDA_L1, 
@@ -1150,6 +1222,7 @@ class EnhancedColorizationLoss(nn.Module):
                  lambda_style=10.0,
                  lambda_skin=5.0,
                  lambda_adversarial=Config.LAMBDA_ADVERSARIAL,
+                 feature_extractor=None,
                  device=None):
         """
         初始化增强型综合损失函数
@@ -1158,9 +1231,14 @@ class EnhancedColorizationLoss(nn.Module):
         :param lambda_style: 风格损失权重
         :param lambda_skin: 肤色一致性损失权重
         :param lambda_adversarial: 对抗损失权重
+        :param feature_extractor: 可选的共享VGG特征提取器。如果为None，则创建新的
         :param device: 计算设备
         """
         super(EnhancedColorizationLoss, self).__init__()
+        
+        if device is None:
+            device = Config.DEVICE
+        self.device = device
         
         self.lambda_l1 = lambda_l1
         self.lambda_perceptual = lambda_perceptual
@@ -1168,10 +1246,23 @@ class EnhancedColorizationLoss(nn.Module):
         self.lambda_skin = lambda_skin
         self.lambda_adversarial = lambda_adversarial
         
-        # 初始化各损失函数
+        # 创建或使用共享的VGG特征提取器
+        if feature_extractor is not None:
+            # 使用传入的共享特征提取器
+            self.feature_extractor = feature_extractor
+            self._owns_extractor = False
+            print('EnhancedColorizationLoss: Using provided shared VGGFeatureExtractor')
+        else:
+            # 创建新的共享特征提取器（只加载一份VGG模型）
+            print('EnhancedColorizationLoss: Creating shared VGGFeatureExtractor (memory-optimized)')
+            self.feature_extractor = VGGFeatureExtractor(device=device)
+            self._owns_extractor = True
+        
+        # 初始化各损失函数，传入共享的特征提取器
+        # 这样 PerceptualLoss 和 StyleLoss 就不会各自独立加载VGG模型了
         self.l1_loss = L1Loss()
-        self.perceptual_loss = PerceptualLoss(device=device)
-        self.style_loss = StyleLoss(device=device)
+        self.perceptual_loss = PerceptualLoss(feature_extractor=self.feature_extractor, device=device)
+        self.style_loss = StyleLoss(feature_extractor=self.feature_extractor, device=device)
         self.skin_loss = SkinColorConsistencyLoss(device=device)
         self.gan_loss = GANLoss(gan_mode='lsgan')
     
@@ -1180,6 +1271,10 @@ class EnhancedColorizationLoss(nn.Module):
         移动到指定设备
         """
         super(EnhancedColorizationLoss, self).to(device)
+        self.device = device
+        # 如果拥有特征提取器，移动它
+        if self._owns_extractor:
+            self.feature_extractor = self.feature_extractor.to(device)
         self.skin_loss = self.skin_loss.to(device)
         return self
     
@@ -1188,6 +1283,8 @@ class EnhancedColorizationLoss(nn.Module):
                                 semantic_probs=None):
         """
         计算生成器的总损失
+        
+        优化：特征只提取一次，感知损失和风格损失共享
         :param fake_ab: 生成的AB通道
         :param real_ab: 真实的AB通道
         :param l_channel: L通道
@@ -1203,23 +1300,38 @@ class EnhancedColorizationLoss(nn.Module):
         loss_l1 = self.l1_loss(fake_ab, real_ab)
         loss_components['l1'] = loss_l1.item()
         
-        # 2. 感知损失
-        loss_perceptual, _, _ = self.perceptual_loss(fake_image, real_image)
+        # ========== 优化：特征只提取一次 ==========
+        # 2. 提取VGG特征（只提取一次，共享给感知损失和风格损失）
+        # 这样就避免了两次VGG前向传播
+        fake_features = self.feature_extractor.extract_features(fake_image)
+        real_features = self.feature_extractor.extract_features(real_image)
+        
+        # 3. 感知损失（使用已提取的特征，不再重复提取）
+        loss_perceptual, _, _ = self.perceptual_loss(
+            fake_image, real_image, 
+            fake_features=fake_features, 
+            real_features=real_features
+        )
         loss_components['perceptual'] = loss_perceptual.item()
         
-        # 3. 风格损失（Gram矩阵，保持老照片年代质感）
-        loss_style, style_loss_details = self.style_loss(fake_image, real_image)
+        # 4. 风格损失（Gram矩阵，保持老照片年代质感）
+        # 使用已提取的特征，不再重复提取
+        loss_style, style_loss_details = self.style_loss(
+            fake_image, real_image,
+            fake_features=fake_features,
+            real_features=real_features
+        )
         loss_components['style'] = loss_style.item()
         loss_components['style_details'] = style_loss_details
         
-        # 4. 肤色一致性损失（防止人脸青紫偏色）
+        # 5. 肤色一致性损失（防止人脸青紫偏色）
         loss_skin, skin_loss_details = self.skin_loss(
             fake_ab, real_ab, l_channel, semantic_probs
         )
         loss_components['skin'] = loss_skin.item()
         loss_components['skin_details'] = skin_loss_details
         
-        # 5. 对抗损失
+        # 6. 对抗损失
         fake_AB = torch.cat([l_channel, fake_ab], dim=1)
         pred_fake = discriminator(fake_AB)
         loss_gan = self.gan_loss(pred_fake, target_is_real=True)
