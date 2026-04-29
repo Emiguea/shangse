@@ -17,91 +17,440 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
-class SpatialAttentionGating(nn.Module):
+class DegradationDetector(nn.Module):
     """
-    空间注意力门控模块
-    用于解码器跳跃连接处，抑制划痕、霉斑等退化区域干扰，聚焦有效语义区域上色
+    退化区域检测器
+    独立的模块，用于检测图像中的退化区域（划痕、霉斑、噪声等）
+    
+    检测原理：
+    1. 分析局部对比度和高频信息
+    2. 学习识别退化区域的特征模式
+    3. 输出退化概率图
+    
+    设计特点：
+    1. 可独立使用或与注意力门控配合
+    2. 支持自适应阈值
+    3. 可通过训练学习退化特征
+    """
+    
+    def __init__(self, in_channels, hidden_channels=16, use_batchnorm=True):
+        """
+        初始化退化区域检测器
+        
+        :param in_channels: 输入特征通道数
+        :param hidden_channels: 隐藏层通道数
+        :param use_batchnorm: 是否使用 BatchNorm
+        """
+        super().__init__()
+        
+        # 主检测网络
+        layers = [
+            nn.Conv2d(in_channels, hidden_channels, kernel_size=3, padding=1),
+        ]
+        
+        if use_batchnorm:
+            layers.append(nn.BatchNorm2d(hidden_channels))
+        
+        layers.extend([
+            nn.ReLU(inplace=True),
+            nn.Conv2d(hidden_channels, hidden_channels // 2, kernel_size=3, padding=1),
+        ])
+        
+        if use_batchnorm:
+            layers.append(nn.BatchNorm2d(hidden_channels // 2))
+        
+        layers.extend([
+            nn.ReLU(inplace=True),
+            nn.Conv2d(hidden_channels // 2, 1, kernel_size=1),
+            nn.Sigmoid()
+        ])
+        
+        self.detector = nn.Sequential(*layers)
+        
+        # 高频特征增强（用于检测边缘、划痕等）
+        self.high_freq_enhance = nn.Sequential(
+            nn.Conv2d(in_channels, hidden_channels, kernel_size=3, padding=1, bias=False),
+            nn.BatchNorm2d(hidden_channels),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(hidden_channels, 1, kernel_size=1),
+            nn.Sigmoid()
+        )
+        
+        # 可学习的融合权重
+        self.fusion_weight = nn.Parameter(torch.tensor(0.5))
+        
+        # 退化程度估计器（用于自适应阈值）
+        self.degree_estimator = nn.Sequential(
+            nn.AdaptiveAvgPool2d(1),
+            nn.Flatten(),
+            nn.Linear(1, 1),
+            nn.Sigmoid()
+        )
+    
+    def forward(self, x, return_detail=False):
+        """
+        前向传播
+        
+        :param x: 输入特征图 [B, C, H, W]
+        :param return_detail: 是否返回详细信息
+        :return: 
+            - degradation_mask: 退化概率图 [B, 1, H, W]
+            - detail: 详细信息字典（可选）
+        """
+        # 主检测路径
+        main_mask = self.detector(x)
+        
+        # 高频增强路径（检测边缘、划痕）
+        high_freq_mask = self.high_freq_enhance(x)
+        
+        # 融合两个路径
+        degradation_mask = (
+            main_mask * self.fusion_weight +
+            high_freq_mask * (1 - self.fusion_weight)
+        )
+        
+        if not return_detail:
+            return degradation_mask
+        
+        # 估计整体退化程度（0-1）
+        # 使用退化掩码的最大值和均值的组合
+        batch_size = x.size(0)
+        degree_estimate = torch.zeros(batch_size, 1, device=x.device)
+        
+        for i in range(batch_size):
+            # 计算每个样本的退化程度
+            mask_i = degradation_mask[i]
+            # 综合考虑：退化区域的比例 + 退化强度
+            deg_ratio = torch.mean(mask_i > 0.3)
+            deg_intensity = torch.mean(mask_i)
+            degree_estimate[i, 0] = deg_ratio * 0.5 + deg_intensity * 0.5
+        
+        detail = {
+            'main_mask': main_mask,
+            'high_freq_mask': high_freq_mask,
+            'fusion_weight': self.fusion_weight.item(),
+            'degree_estimate': degree_estimate  # [B, 1]
+        }
+        
+        return degradation_mask, detail
+
+
+class AdaptiveGatingController(nn.Module):
+    """
+    自适应门控控制器
+    动态调整门控策略，根据图像特征决定是否应用退化抑制
     
     工作原理：
-    1. 对编码器特征（跳跃连接）和解码器特征进行门控
-    2. 学习识别"有效区域"和"退化区域"
-    3. 抑制退化区域的特征传播，增强有效区域
+    1. 分析输入特征的统计特性
+    2. 估计退化程度
+    3. 动态调整门控参数
     
     解决的问题：
-    - 天空误上草地绿
-    - 人脸染衣物色
-    - 划痕、霉斑等退化区域影响上色结果
+    - 如果图像没有退化，不应用抑制
+    - 如果图像有轻微退化，应用轻微抑制
+    - 如果图像有严重退化，应用强抑制
     """
     
-    def __init__(self, in_channels, gating_channels, reduction_ratio=8):
+    def __init__(self, in_channels, base_threshold=0.3, max_alpha=0.8):
         """
-        初始化空间注意力门控
+        初始化自适应控制器
         
-        :param in_channels: 编码器特征通道数（跳跃连接）
-        :param gating_channels: 解码器特征通道数
-        :param reduction_ratio: 压缩比例，用于减少参数量
+        :param in_channels: 输入通道数
+        :param base_threshold: 基础阈值（低于此值不应用抑制）
+        :param max_alpha: 最大抑制强度
         """
-        super(SpatialAttentionGating, self).__init__()
+        super().__init__()
         
-        # 编码器特征的变换
-        self.W_x = nn.Conv2d(in_channels, in_channels // reduction_ratio, kernel_size=1)
-        self.W_g = nn.Conv2d(gating_channels, in_channels // reduction_ratio, kernel_size=1)
+        self.base_threshold = base_threshold
+        self.max_alpha = max_alpha
         
-        # 注意力门控
-        self.attention = nn.Sequential(
+        # 特征统计分析器
+        self.stat_analyzer = nn.Sequential(
+            nn.AdaptiveAvgPool2d(1),
+            nn.Flatten(),
+            nn.Linear(in_channels, in_channels // 4),
             nn.ReLU(inplace=True),
-            nn.Conv2d(in_channels // reduction_ratio, 1, kernel_size=1),
-            nn.Sigmoid()
+            nn.Linear(in_channels // 4, 2)  # [need_suppression, alpha_scale]
         )
         
-        # 可选：退化区域检测模块
-        # 学习识别高对比度、高频的退化区域（划痕、霉斑）
-        self.degradation_detector = nn.Sequential(
-            nn.Conv2d(in_channels, 16, kernel_size=3, padding=1),
-            nn.BatchNorm2d(16),
-            nn.ReLU(inplace=True),
-            nn.Conv2d(16, 1, kernel_size=1),
-            nn.Sigmoid()
-        )
-        
-        # 可学习的权重参数
-        self.alpha = nn.Parameter(torch.tensor(0.5))  # 退化区域抑制权重
+        # 初始化：默认不启用强抑制
+        nn.init.constant_(self.stat_analyzer[-1].weight, 0)
+        nn.init.constant_(self.stat_analyzer[-1].bias, torch.tensor([-2.0, 0.5]))
     
-    def forward(self, x, g):
+    def forward(self, x, degradation_mask=None, degree_estimate=None):
+        """
+        前向传播
+        
+        :param x: 输入特征图
+        :param degradation_mask: 退化掩码（可选）
+        :param degree_estimate: 退化程度估计（可选）
+        :return: 门控参数字典
+        """
+        batch_size = x.size(0)
+        
+        # 分析特征统计
+        stat_output = self.stat_analyzer(x)  # [B, 2]
+        
+        # 第一个输出：是否需要抑制（sigmoid 后为 0-1）
+        need_suppression = torch.sigmoid(stat_output[:, 0:1])  # [B, 1]
+        
+        # 第二个输出：抑制强度缩放因子（sigmoid 后为 0-1）
+        alpha_scale = torch.sigmoid(stat_output[:, 1:2])  # [B, 1]
+        
+        # 如果提供了退化程度估计，结合使用
+        if degree_estimate is not None:
+            # 融合：网络学习的 + 直接估计的
+            need_suppression = need_suppression * 0.5 + degree_estimate * 0.5
+        
+        # 计算动态 alpha
+        # 公式：alpha = need_suppression * alpha_scale * max_alpha
+        # - 当 need_suppression 接近 0 时，alpha 接近 0（不抑制）
+        # - 当 need_suppression 接近 1 时，alpha 由 alpha_scale 决定
+        
+        # 扩展到空间维度 [B, 1, H, W]
+        dynamic_alpha = need_suppression.unsqueeze(-1).unsqueeze(-1) * \
+                        alpha_scale.unsqueeze(-1).unsqueeze(-1) * \
+                        self.max_alpha
+        
+        # 计算有效掩码阈值
+        # 只有超过阈值的区域才应用抑制
+        effective_threshold = self.base_threshold * need_suppression.unsqueeze(-1).unsqueeze(-1)
+        
+        return {
+            'need_suppression': need_suppression,        # [B, 1]
+            'alpha_scale': alpha_scale,                  # [B, 1]
+            'dynamic_alpha': dynamic_alpha,              # [B, 1, H, W] 广播后
+            'effective_threshold': effective_threshold,  # [B, 1, 1, 1]
+            'max_alpha': self.max_alpha,
+            'base_threshold': self.base_threshold
+        }
+
+
+class SpatialAttentionGating(nn.Module):
+    """
+    空间注意力门控模块（重构版）
+    
+    改进设计：
+    1. 解耦退化检测器和注意力门控
+    2. 支持独立控制：有效区域增强、退化区域抑制
+    3. 自适应机制：根据图像特征动态调整
+    4. 阈值保护：防止错误抑制正常区域
+    
+    工作原理：
+    ┌─────────────────────────────────────────────────────────────┐
+    │                      SpatialAttentionGating                    │
+    ├─────────────────────────────────────────────────────────────┤
+    │                                                                 │
+    │   编码器特征(x) ──┬──► 有效区域注意力 ──┐                     │
+    │                    │                      │                     │
+    │                    ├──► 退化检测器 ──────┼──► 自适应控制器    │
+    │                    │                      │       │             │
+    │   解码器特征(g) ───┘                      │       ▼             │
+    │                                           │  动态门控参数       │
+    │                                           │       │             │
+    │                                           ▼       ▼             │
+    │                                    ┌─────────────────┐          │
+    │                                    │  组合注意力      │          │
+    │                                    │  (阈值保护)     │          │
+    │                                    └────────┬────────┘          │
+    │                                             │                    │
+    │                                             ▼                    │
+    │                                    门控后的特征                   │
+    │                                                                 │
+    └─────────────────────────────────────────────────────────────┘
+    
+    配置选项：
+    - use_attention_gating: 是否使用有效区域注意力（默认 True）
+    - use_degradation_detection: 是否使用退化检测（默认 True）
+    - use_adaptive_control: 是否使用自适应控制（默认 True）
+    - fixed_alpha: 固定的退化抑制强度（仅当自适应关闭时使用）
+    - degradation_threshold: 退化区域最小概率阈值
+    """
+    
+    def __init__(self, 
+                 in_channels, 
+                 gating_channels, 
+                 reduction_ratio=8,
+                 use_attention_gating=True,
+                 use_degradation_detection=True,
+                 use_adaptive_control=True,
+                 fixed_alpha=0.5,
+                 degradation_threshold=0.3,
+                 max_alpha=0.8):
+        """
+        初始化空间注意力门控（重构版）
+        
+        :param in_channels: 编码器特征通道数
+        :param gating_channels: 解码器特征通道数
+        :param reduction_ratio: 压缩比例
+        :param use_attention_gating: 是否使用有效区域注意力
+        :param use_degradation_detection: 是否使用退化检测
+        :param use_adaptive_control: 是否使用自适应控制
+        :param fixed_alpha: 固定的退化抑制强度（自适应关闭时使用）
+        :param degradation_threshold: 退化区域最小概率阈值
+        :param max_alpha: 最大退化抑制强度
+        """
+        super().__init__()
+        
+        self.use_attention_gating = use_attention_gating
+        self.use_degradation_detection = use_degradation_detection
+        self.use_adaptive_control = use_adaptive_control
+        self.fixed_alpha = fixed_alpha
+        self.degradation_threshold = degradation_threshold
+        
+        # 有效区域注意力门控
+        if use_attention_gating:
+            self.W_x = nn.Conv2d(in_channels, in_channels // reduction_ratio, kernel_size=1)
+            self.W_g = nn.Conv2d(gating_channels, in_channels // reduction_ratio, kernel_size=1)
+            
+            self.attention = nn.Sequential(
+                nn.ReLU(inplace=True),
+                nn.Conv2d(in_channels // reduction_ratio, 1, kernel_size=1),
+                nn.Sigmoid()
+            )
+        
+        # 退化区域检测器
+        if use_degradation_detection:
+            self.degradation_detector = DegradationDetector(
+                in_channels=in_channels,
+                hidden_channels=16
+            )
+        
+        # 自适应控制器
+        if use_adaptive_control and use_degradation_detection:
+            self.adaptive_controller = AdaptiveGatingController(
+                in_channels=in_channels,
+                base_threshold=degradation_threshold,
+                max_alpha=max_alpha
+            )
+        
+        # 可学习的参数：有效区域增强强度
+        # 这是一个独立于退化抑制的参数
+        self.attention_gain = nn.Parameter(torch.tensor(1.0))
+        
+        # 模式标记
+        self._mode = 'train'  # 'train' 或 'eval'
+    
+    def train(self, mode=True):
+        """设置训练模式"""
+        super().train(mode)
+        self._mode = 'train' if mode else 'eval'
+        return self
+    
+    def eval(self):
+        """设置评估模式"""
+        return self.train(False)
+    
+    def forward(self, x, g, return_detail=False):
         """
         前向传播
         
         :param x: 编码器特征（跳跃连接）[B, C, H, W]
-        :param g: 解码器特征（来自上一层）[B, C', H, W]
-        :return: 门控后的特征 + 注意力权重
+        :param g: 解码器特征 [B, C', H, W]
+        :param return_detail: 是否返回详细信息
+        :return: 
+            - gated_x: 门控后的特征
+            - detail: 详细信息字典（可选）
         """
+        batch_size = x.size(0)
+        detail = {}
+        
         # 调整 g 的大小以匹配 x
         if g.size()[2:] != x.size()[2:]:
             g = F.interpolate(g, size=x.size()[2:], mode='bilinear', align_corners=False)
         
-        # 特征变换
-        x1 = self.W_x(x)
-        g1 = self.W_g(g)
+        # ========== 1. 有效区域注意力 ==========
+        if self.use_attention_gating:
+            # 特征变换
+            x1 = self.W_x(x)
+            g1 = self.W_g(g)
+            
+            # 计算有效区域注意力
+            attention = self.attention(x1 + g1)  # [B, 1, H, W]
+            
+            # 应用注意力增益
+            attention = torch.sigmoid(self.attention_gain * (attention - 0.5) + 0.5)
+            
+            detail['attention'] = attention
+            detail['attention_gain'] = self.attention_gain.item()
+        else:
+            # 不使用注意力，全部为 1
+            attention = torch.ones(batch_size, 1, x.size(2), x.size(3), device=x.device)
+            detail['attention'] = attention
         
-        # 计算注意力权重
-        attention = self.attention(x1 + g1)  # [B, 1, H, W]
+        # ========== 2. 退化区域检测 ==========
+        if self.use_degradation_detection:
+            if return_detail:
+                degradation_mask, deg_detail = self.degradation_detector(x, return_detail=True)
+                detail['degradation_mask'] = degradation_mask
+                detail['deg_detail'] = deg_detail
+            else:
+                degradation_mask = self.degradation_detector(x, return_detail=False)
+                detail['degradation_mask'] = degradation_mask
+        else:
+            # 不使用退化检测，全部为 0
+            degradation_mask = torch.zeros(batch_size, 1, x.size(2), x.size(3), device=x.device)
+            detail['degradation_mask'] = degradation_mask
         
-        # 检测退化区域
-        degradation_mask = self.degradation_detector(x)  # [B, 1, H, W]
+        # ========== 3. 门控控制 ==========
+        if self.use_degradation_detection:
+            if self.use_adaptive_control:
+                # 使用自适应控制
+                degree_estimate = detail.get('deg_detail', {}).get('degree_estimate') if return_detail else None
+                
+                gating_params = self.adaptive_controller(
+                    x, degradation_mask, degree_estimate
+                )
+                detail['gating_params'] = gating_params
+                
+                # 动态 alpha
+                alpha = gating_params['dynamic_alpha']
+                
+                # 阈值保护：只有超过阈值的退化区域才应用抑制
+                effective_threshold = gating_params['effective_threshold']
+                thresholded_mask = torch.where(
+                    degradation_mask > effective_threshold,
+                    degradation_mask,
+                    torch.zeros_like(degradation_mask)
+                )
+                detail['thresholded_mask'] = thresholded_mask
+                
+                # 组合注意力
+                # 公式：combined = attention * (1 - alpha * thresholded_mask)
+                # 当 need_suppression 为 0 时，alpha 为 0，combined = attention
+                combined_attention = attention * (1 - alpha * thresholded_mask)
+            else:
+                # 使用固定 alpha
+                alpha = self.fixed_alpha
+                
+                # 阈值保护
+                thresholded_mask = torch.where(
+                    degradation_mask > self.degradation_threshold,
+                    degradation_mask,
+                    torch.zeros_like(degradation_mask)
+                )
+                detail['thresholded_mask'] = thresholded_mask
+                
+                # 组合注意力
+                combined_attention = attention * (1 - alpha * thresholded_mask)
+                
+                detail['gating_params'] = {
+                    'fixed_alpha': alpha,
+                    'degradation_threshold': self.degradation_threshold
+                }
+        else:
+            # 不使用退化检测，只使用有效区域注意力
+            combined_attention = attention
+            detail['thresholded_mask'] = torch.zeros_like(degradation_mask)
         
-        # 组合注意力：增强有效区域，抑制退化区域
-        # attention 表示有效区域的注意力
-        # degradation_mask 表示退化区域的概率
-        combined_attention = attention * (1 - self.alpha * degradation_mask)
+        detail['combined_attention'] = combined_attention
         
-        # 应用门控
+        # ========== 4. 应用门控 ==========
         gated_x = x * combined_attention
         
-        return gated_x, {
-            'attention': attention,
-            'degradation_mask': degradation_mask,
-            'combined_attention': combined_attention
-        }
+        if return_detail:
+            return gated_x, detail
+        return gated_x, detail
 
 
 class LayerNorm(nn.Module):

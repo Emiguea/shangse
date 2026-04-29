@@ -20,33 +20,55 @@ from models.generator import DoubleConv, OutConv
 
 class GatedAttentionUp(nn.Module):
     """
-    带空间注意力门控的上采样块
+    带空间注意力门控的上采样块（重构版）
     用于解码器跳跃连接处，抑制退化区域干扰
     
+    改进设计：
+    1. 支持独立配置：有效区域注意力、退化检测、自适应控制
+    2. 阈值保护：防止错误抑制正常区域
+    3. 动态调整：根据图像特征自适应
+    
     工作原理：
-    1. 对编码器特征（跳跃连接）应用空间注意力门控
-    2. 门控学习识别有效区域和退化区域
-    3. 抑制划痕、霉斑等退化区域的特征传播
+    - 有效区域注意力：学习关注语义相关区域
+    - 退化区域检测：识别划痕、霉斑等
+    - 自适应控制：根据图像特征动态调整门控策略
     
     解决的问题：
     - 划痕、霉斑影响上色结果
     - 跨域污染（天空误上草地绿）
+    - 正常纹理被错误抑制
     """
     
     def __init__(self, in_channels, out_channels, bilinear=True, 
-                 use_gating=True, reduction_ratio=8):
+                 use_gating=True, 
+                 use_attention_gating=True,
+                 use_degradation_detection=True,
+                 use_adaptive_control=True,
+                 reduction_ratio=8,
+                 fixed_alpha=0.5,
+                 degradation_threshold=0.3,
+                 max_alpha=0.8):
         """
-        初始化带空间注意力门控的上采样块
+        初始化带空间注意力门控的上采样块（重构版）
         
         :param in_channels: 输入通道数
         :param out_channels: 输出通道数
         :param bilinear: 是否使用双线性插值
-        :param use_gating: 是否使用注意力门控
+        :param use_gating: 是否使用门控（总开关）
+        :param use_attention_gating: 是否使用有效区域注意力
+        :param use_degradation_detection: 是否使用退化检测
+        :param use_adaptive_control: 是否使用自适应控制
         :param reduction_ratio: 门控压缩比例
+        :param fixed_alpha: 固定的退化抑制强度（自适应关闭时使用）
+        :param degradation_threshold: 退化区域最小概率阈值
+        :param max_alpha: 最大退化抑制强度
         """
         super().__init__()
         
         self.use_gating = use_gating
+        self.use_attention_gating = use_attention_gating
+        self.use_degradation_detection = use_degradation_detection
+        self.use_adaptive_control = use_adaptive_control
         
         # 上采样方式
         if bilinear:
@@ -61,9 +83,15 @@ class GatedAttentionUp(nn.Module):
             # 门控通道数：in_channels//2 是上采样后的通道数
             # out_channels 是编码器特征的通道数（在 U-Net 中通常相等）
             self.gating = SpatialAttentionGating(
-                in_channels=out_channels,  # 编码器特征通道数
-                gating_channels=in_channels // 2,  # 解码器特征通道数
-                reduction_ratio=reduction_ratio
+                in_channels=out_channels,           # 编码器特征通道数
+                gating_channels=in_channels // 2,   # 解码器特征通道数
+                reduction_ratio=reduction_ratio,
+                use_attention_gating=use_attention_gating,
+                use_degradation_detection=use_degradation_detection,
+                use_adaptive_control=use_adaptive_control,
+                fixed_alpha=fixed_alpha,
+                degradation_threshold=degradation_threshold,
+                max_alpha=max_alpha
             )
     
     def forward(self, x1, x2, return_gating_info=False):
@@ -88,7 +116,7 @@ class GatedAttentionUp(nn.Module):
         # 应用空间注意力门控
         gating_info = None
         if self.use_gating:
-            x2, gating_info = self.gating(x2, x1)
+            x2, gating_info = self.gating(x2, x1, return_detail=return_gating_info)
         
         # 拼接特征
         x = torch.cat([x2, x1], dim=1)
